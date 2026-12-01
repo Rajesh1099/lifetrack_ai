@@ -7,6 +7,9 @@ from app.core.tokens import decode_access_token  # Imports our access token vali
 from app.models.user import User  # Imports the User database model.
 import hashlib  # Hashes the JWT ID before checking the database.
 from app.models.revoked_access_token import RevokedAccessToken  # Imports the revoked access-token model.
+from app.models.token_family import TokenFamily  # Imports the login-session model.
+from datetime import datetime, timezone  # Imports UTC-aware date and time utilities.
+
 
 bearer_scheme = HTTPBearer()  # Extracts Bearer credentials from requests.
 
@@ -19,6 +22,7 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(bearer_
         payload = decode_access_token(token)  # Validates JWT and retrieves all claims.
         user_id = int(payload["sub"])  # Extracts the user ID from JWT claims.
         token_id = payload["jti"]  # Extracts the unique JWT ID.
+        family_id = payload["family_id"]  # Extracts the login-session ID from JWT claims.
 
     except (ValueError, KeyError) as exc:  # Handles invalid tokens or missing claims.
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token") from exc  # Returns HTTP 401.
@@ -29,6 +33,20 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(bearer_
 
     if revoked_token is not None:  # Checks whether a matching revocation record exists.
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Access token has been revoked")  # Rejects the revoked token.
+    
+    token_family = db.query(TokenFamily).filter(TokenFamily.family_id == family_id).first()  # Retrieves the login session associated with this access token.
+
+    if token_family is None:  # Checks whether the login session exists.
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token session not found")  # Rejects tokens without a valid session.
+
+    if token_family.user_id != user_id:  # Checks whether the session belongs to the authenticated user.
+       raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token session user mismatch")  # Rejects inconsistent session ownership.
+
+    if token_family.revoked_at is not None:  # Checks whether the entire login session was revoked.
+       raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Login session has been revoked")  # Rejects all access tokens from this session.
+
+    if token_family.expires_at <= datetime.now(timezone.utc):  # Checks whether the absolute 30-day session expiry has passed.
+       raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Login session has expired")  # Rejects expired sessions.
 
     user = db.query(User).filter(User.id == user_id).first()  # Finds the user in PostgreSQL.
 

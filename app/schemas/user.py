@@ -75,3 +75,10 @@ class Token(BaseModel):  # Schema for authentication tokens
     access_token: str  # JWT access token
     refresh_token: str  # JWT refresh token
     token_type: str  # Token type, normally bearer
+
+
+class ResendVerificationRequest(BaseModel):  # Schema for requesting another verification email
+    email: EmailStr = Field(  # Validate the email address
+        ...,  # Make the email mandatory
+        description="Email address used during registration."  # Explain the expected input
+    )    

@@ -1,4 +1,6 @@
 & "C:\Program Files\PostgreSQL\18\bin\psql.exe" -U lifetrack_user -h localhost -p 5432 -d lifetrack_ai
+docker start lifetrack-redis
+python -m compileall app
 
 auth.py will handle HTTP requests and responses.
 

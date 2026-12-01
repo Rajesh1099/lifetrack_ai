@@ -5,15 +5,19 @@ from sqlalchemy.orm import Session # Import the database session type
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials  # Extract access token from Authorization header
 
 from app.database.session import get_db # Import the function that provides a database session
-from app.schemas.user import UserCreate, UserResponse, UserLogin, Token  # Import schemas for registration and login  
-from app.services.auth_service import (  # Import authentication service functions
-    register_user,  # Register a new user
-    login_user,  # Authenticate a user
-    refresh_tokens,  # Generate new tokens
-    logout_user,  # Revoke a refresh token
-    verify_user_email,  # Verify a user's email address
+from app.schemas.user import UserCreate, UserResponse, UserLogin, Token, ResendVerificationRequest  # Import authentication and resend request schemas
+from app.services.auth_service import (  # Import authentication service functions.
+    register_user,  # Register a new user.
+    login_user,  # Authenticate a user.
+    refresh_tokens,  # Generate new tokens.
+    logout_user,  # Revoke the current device's session.
+    logout_all_devices,  # Revoke all sessions belonging to the authenticated user.
+    verify_user_email,  # Verify a user's email address.
+    resend_verification_email,  # Queue another verification email.
 )
 from app.schemas.refresh_token import RefreshTokenRequest  # Import refresh-token request schema
+from app.api.dependencies import get_current_user  # Identifies the authenticated user from the access token.
+from app.models.user import User  # Imports the user model for the authenticated-user dependency.
 
 
 router=APIRouter(prefix="/auth",tags=["Authentication"]) # Create a router for authentication endpoints
@@ -84,7 +88,38 @@ def logout(
             status_code=status.HTTP_401_UNAUTHORIZED,  # Return HTTP 401
             detail=str(exc),  # Return error reason
         ) from exc
+        
 
-    
+@router.post("/logout-all")  # Defines POST /auth/logout-all.
+def logout_all(
+    current_user: User = Depends(get_current_user),  # Gets the authenticated user from the access token.
+    db: Session = Depends(get_db),  # Injects the database session.
+):
+    try:  # Handles possible logout errors.
+        result = logout_all_devices(db, current_user.id)  # Revokes every active session belonging to this user.
+        return result  # Returns the logout confirmation.
+
+    except Exception as exc:  # Handles unexpected database or service errors.
+        raise HTTPException(  # Converts the service error into an HTTP response.
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,  # Returns HTTP 500 for unexpected failures.
+            detail="Unable to log out from all devices",  # Returns a safe error message.
+        ) from exc  # Preserves the original exception for debugging.
+        
+
+
+@router.post("/resend-verification")  # Define POST /auth/resend-verification
+def resend_verification(
+    data: ResendVerificationRequest,  # Receive and validate the email address
+    db: Session = Depends(get_db),  # Inject the database session
+):
+    try:  # Handle resend validation errors
+        message = resend_verification_email(db, data.email)  # Queue a new verification email
+        return {"message": message}  # Return the service response
+
+    except ValueError as exc:  # Catch cooldown, expiry, and resend-limit errors
+        raise HTTPException(  # Convert the service error into an HTTP response
+            status_code=status.HTTP_400_BAD_REQUEST,  # Return HTTP 400 for invalid resend requests
+            detail=str(exc),  # Return the reason for rejection
+        ) from exc    
         
 

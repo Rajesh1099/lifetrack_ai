@@ -28,6 +28,7 @@ class Settings(BaseSettings):  # Define all application configuration settings
     SMTP_PASSWORD: str  # Gmail app password
     SMTP_FROM_EMAIL: str  # Sender email address
     SMTP_FROM_NAME: str  # Sender display name
+    REDIS_URL: str # Redis server connection URL
 
     model_config = SettingsConfigDict(  # Configure how settings are loaded
         env_file=Path(__file__).resolve().parents[2] / ".env",  # Load variables from backend/.env
