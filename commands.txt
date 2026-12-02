@@ -1,6 +1,23 @@
+python -m alembic revision --autogenerate -m "add password reset tokens"
+python -m alembic upgrade head
+
+
 & "C:\Program Files\PostgreSQL\18\bin\psql.exe" -U lifetrack_user -h localhost -p 5432 -d lifetrack_ai
+
 docker start lifetrack-redis
+
 python -m compileall app
+
+python -m app.services.email_dispatcher
+
+python -m app.workers.email_worker
+
+.\venv\Scripts\Activate.ps1 
+
+uvicorn app.main:app --reload
+
+"email": "tonystarc1099@gmail.com",
+  "password": "Tony@1234"
 
 auth.py will handle HTTP requests and responses.
 

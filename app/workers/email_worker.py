@@ -41,6 +41,7 @@ from app.services.email_service import send_email  # Send emails through SMTP
 from app.services.email_retry_service import (
     get_email_retry_delay,  # Calculate the next retry delay
     mark_email_job_failed,  # Update a failed email job
+    is_registration_valid,
 )
 
 CONSUMER_NAME = f"email-worker-{socket.gethostname()}"  # Identify this Redis consumer
@@ -108,37 +109,66 @@ def get_email_job(db: Session, outbox_id: int) -> EmailOutbox | None:
 def is_email_job_pending(email_job: EmailOutbox) -> bool:  # Check whether the email job is pending
     return email_job.status == "PENDING"  # Return True only when the job is pending
 
-def generate_verification_token(user: User) -> str:  # Generate a verification token for the user
-    return generate_email_token(user.email)  # Create a token using the user's email address
+#Function purpose: get_email_job_user() retrieves the user associated with an email job.
 
+def get_email_job_user(db: Session, user_id: int) -> User | None:  # Fetch and lock the user linked to an email job
+    statement = (  # Build the database query
+        select(User)  # Select the user record
+        .where(User.id == user_id)  # Find the user with the given ID
+        .with_for_update()  # Lock the user row until the transaction commits or rolls back
+        .execution_options(populate_existing=True)  # Refresh the user with the latest database values
+    )
 
-def get_email_job_user(db: Session, user_id: int) -> User | None:  # Fetch the user linked to an email job
-    statement = select(User).where(User.id == user_id)  # Find the user with the given ID
-    user = db.scalar(statement)  # Execute the query and retrieve the user
+    user = db.scalar(statement)  # Execute the query and retrieve the locked user
     return user  # Return the user, or None if not found
 
 
-async def send_verification_email_job(  # Define an asynchronous function to send one verification email
-    db: Session,  # Receive the PostgreSQL database session
-    email_job: EmailOutbox  # Receive the email job retrieved from PostgreSQL
+
+def generate_verification_token(user: User) -> tuple[str, str]:  # Generate a verification token and its unique ID
+    return generate_email_token(user.email)  # Return the signed token and its JTI
+
+#send_verification_email_job() generates the latest verification token, 
+# saves its JTI in PostgreSQL, and sends the verification email.
+
+async def send_verification_email_job(
+    db: Session,  # Receive the database session
+    email_job: EmailOutbox  # Receive the email job to process
 ) -> User:
-    user = get_email_job_user(db, email_job.user_id)  # Find the user associated with this email job
+    user = get_email_job_user(db, email_job.user_id)  # Find and lock the user associated with this email job
 
     if user is None:  # Check whether the user still exists
-        raise ValueError("User associated with email job was not found")  # Stop processing if the user is missing
+        raise ValueError("User associated with email job was not found")  # Stop if the user is missing
 
-    verification_token = generate_verification_token(user)  # Generate a fresh verification token
-    subject, body, html_body = build_verification_email(user, verification_token)  # Prepare the email content
+    if user.is_verified:  # Check whether the email has already been verified
+        raise ValueError("User email is already verified")  # Do not send another verification email
 
-    await asyncio.to_thread(  # Run the synchronous SMTP function in a separate thread
-        send_email,  # Specify the function that sends the email
-        email_job.recipient,  # Specify the recipient's email address
-        subject,  # Specify the email subject
-        body,  # Specify the plain-text email content
-        html_body  # Specify the HTML email content
+    if not is_registration_valid(user):  # Check whether the original 15-minute registration window is still active
+        user.verification_token_jti = None  # Invalidate any previously generated verification token
+        db.commit()  # Save the token invalidation
+        raise ValueError("Registration verification window has expired")  # Stop processing this email
+
+    verification_token, token_jti = generate_verification_token(user)  # Generate the JWT and its unique identifier
+
+    user.verification_token_jti = token_jti  # Store this token's JTI as the latest valid identifier
+
+    subject, body, html_body = build_verification_email(  # Prepare the verification email
+        user,
+        verification_token,
     )
-    
-    return user  # Give the successfully processed user back to the caller
+
+    db.commit()  # Save the latest JTI before attempting email delivery
+
+    await asyncio.to_thread(  # Run the blocking SMTP operation in a separate thread
+        send_email,
+        email_job.recipient,
+        subject,
+        body,
+        html_body
+    )
+
+    return user  # Return the user after the email has been submitted
+
+
 
 #Purpose: Records that SMTP successfully accepted the email and updates the user's latest successful verification email timestamp.
 

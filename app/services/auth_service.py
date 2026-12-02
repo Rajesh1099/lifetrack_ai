@@ -6,106 +6,37 @@ The flow is:
 3. Business logic: The service uses that session to query, insert, update or delete records in PostgreSQL.
 4. After the request: FastAPI runs the cleanup in get_db() and closes the session.
 '''
-from datetime import datetime, timedelta, timezone  # Provides timezone-aware time and deadline calculations.
-import logging  # Provides application logging.
-import smtplib  # Provides SMTP-specific exception types.
-logger = logging.getLogger(__name__)  # Creates a logger for this service module.
-import uuid  # Generates unique login-session IDs.
-from sqlalchemy.exc import IntegrityError  # Handles database constraint violations such as duplicate emails.
-from app.models.token_family import TokenFamily  # Imports the login-session model.
-import hashlib  # Hashes JWT IDs before storing them.
-from app.core.tokens import decode_access_token_for_logout  # Decodes access tokens during logout, including expired tokens.
-from app.models.revoked_access_token import RevokedAccessToken  # Imports revoked access-token model.
-from html import escape  # Safely escape user-provided text before inserting it into HTML
-from sqlalchemy.orm import Session  # Imports the database session type.
-from app.models.user import User  # Imports the User database model.
-from app.schemas.user import UserCreate  # Imports the registration request schema.
-from app.core.security import hash_password,verify_password  # Imports the password hashing n verify function.
-from app.models.refresh_token import RefreshToken  # Imports the refresh token database model.
-from app.core.tokens import create_access_token,create_refresh_token, hash_refresh_token  # Imports token generation and hashing functions.
-from app.services.email_service import send_email
-from app.core.email_tokens import generate_email_token,verify_email_token
-from app.core.config import settings
-from textwrap import dedent  # Remove common indentation from multiline HTML
-from app.models.email_outbox import EmailOutbox  # Import the email outbox model
+
+from datetime import datetime, timedelta, timezone  # Provides timezone-aware time and deadline calculations
+import logging  # Provides application logging
+logger = logging.getLogger(__name__)  # Creates a logger for this service module
+
+import uuid  # Generates unique login-session IDs
+import hashlib  # Hashes JWT IDs before storing them
+
+from sqlalchemy.exc import IntegrityError  # Handles database constraint violations
+from sqlalchemy.orm import Session  # Provides the database session type
+
+from app.models.token_family import TokenFamily  # Imports the login-session model
+from app.models.revoked_access_token import RevokedAccessToken  # Imports revoked access-token model
+from app.models.user import User  # Imports the User database model
+from app.models.refresh_token import RefreshToken  # Imports the refresh-token database model
+from app.models.email_outbox import EmailOutbox  # Imports the email outbox model
+
+from app.schemas.user import UserCreate  # Imports the registration request schema
+
+from app.core.security import hash_password, verify_password  # Imports password hashing and verification functions
+from app.core.tokens import (  # Imports login token functions
+    decode_access_token_for_logout,
+    create_access_token,
+    create_refresh_token,
+    hash_refresh_token,
+)
+from app.core.email_tokens import verify_email_token  # Imports email verification token validation
 
 
 def get_user_by_email(db: Session, email: str) -> User | None:  # Receives the database session and email.
     return db.query(User).filter(User.email == email).first()  # Finds and returns the matching user.
-
-
-def send_verification_email_to_user(user: User) -> bool:  # Generate and send the verification email.
-    email_token = generate_email_token(user.email)  # Generate a fresh verification token.
-
-    verification_link = (  # Construct the verification URL.
-        f"{settings.BACKEND_BASE_URL}"  # Add the backend base URL.
-        f"{settings.API_V1_PREFIX}/auth/verify-email?token={email_token}"  # Add the verification endpoint and token.
-    )
-
-    safe_first_name = escape(user.first_name)  # Escape HTML-sensitive characters in the first name.
-
-    subject = "Verify your LifeTrack AI account"  # Set the email subject.
-
-    body = (  # Create the plain-text email.
-        f"Hello {user.first_name},\n\n"  # Greet the user.
-        "Welcome to LifeTrack AI!\n"  # Welcome the user.
-        "Please verify your email using this link:\n\n"  # Explain the required action.
-        f"{verification_link}\n\n"  # Include the verification link.
-        "This link expires in 5 minutes.\n"  # Explain token expiry.
-        "If you did not create this account, ignore this email."  # Add a security notice.
-    )
-
-    html_body = dedent(f""" 
-    <!DOCTYPE html>
-    <html>
-    <body style="margin:0; padding:0; background-color:#f1f5f9; font-family:Arial,sans-serif;">
-        <table width="100%" cellpadding="0" cellspacing="0" style="background-color:#f1f5f9; padding:30px 10px;">
-            <tr>
-                <td align="center">
-                    <table width="100%" cellpadding="0" cellspacing="0" style="max-width:560px; background-color:#ffffff; border-radius:12px; overflow:hidden;">
-                        <tr>
-                            <td align="center" style="background-color:#142d4e; padding:30px 20px;">
-                                <h1 style="color:#ffffff; margin:0; font-size:28px;">LifeTrack AI</h1>
-                                <p style="color:#c7d8ed; margin:8px 0 0; font-size:12px; letter-spacing:2px;">YOUR PERSONAL LIFE ASSISTANT</p>
-                            </td>
-                        </tr>
-                        <tr>
-                            <td style="padding:35px 30px; color:#334155;">
-                                <h2 style="color:#172b4d; text-align:center; font-size:24px;">Verify your email</h2>
-                                <p style="font-size:15px;">Hello {safe_first_name},</p>
-                                <p style="font-size:15px; line-height:1.7;">Welcome to LifeTrack AI! Please verify your email address to activate your account.</p>
-                                <table align="center" cellpadding="0" cellspacing="0" style="margin:30px auto;">
-                                    <tr>
-                                        <td align="center" style="background-color:#2563eb; border-radius:8px;">
-                                            <a href="{escape(verification_link, quote=True)}" style="display:inline-block; padding:15px 28px; color:#ffffff; text-decoration:none; font-weight:bold; font-size:15px;">Verify Email Address</a>
-                                        </td>
-                                    </tr>
-                                </table>
-                                <p style="font-size:13px; color:#64748b; text-align:center;">This verification link expires in <strong>5 minutes</strong>.</p>
-                                <hr style="border:none; border-top:1px solid #e2e8f0; margin:30px 0;">
-                                <p style="font-size:12px; color:#64748b; line-height:1.6;">If you did not create this account, you can safely ignore this email.</p>
-                            </td>
-                        </tr>
-                        <tr>
-                            <td align="center" style="background-color:#f8fafc; padding:20px;">
-                                <p style="font-size:11px; color:#94a3b8; margin:0;">© LifeTrack AI. All rights reserved.</p>
-                            </td>
-                        </tr>
-                    </table>
-                </td>
-            </tr>
-        </table>
-    </body>
-    </html>
-    """)
-
-    try:  # Attempt to send the email.
-        send_email(user.email, subject, body, html_body)  # Send the plain-text and HTML versions.
-        user.verification_email_last_sent_at = datetime.now(timezone.utc)  # Record the successful email delivery attempt time.
-        return True  # Report that sending succeeded.
-    except (smtplib.SMTPException, OSError):  # Catch SMTP and network failures.
-        logger.exception("Verification email delivery failed for user_id=%s", user.id)  # Log the sending failure.
-        return False  # Report that sending failed.
 
 
 def register_user(db: Session, user_data: UserCreate) -> User:  # Handle user registration.
@@ -166,6 +97,9 @@ def register_user(db: Session, user_data: UserCreate) -> User:  # Handle user re
         db.rollback()  # Undo all pending database changes.
         raise  # Preserve the original exception.
 
+
+#Function purpose: resend_verification_email() checks whether a user 
+# can request another verification email and queues the email job.
 def resend_verification_email(db: Session, email: str) -> dict:
     try:
         user = db.query(User).filter(  # Find the user using their email
@@ -214,7 +148,8 @@ def resend_verification_email(db: Session, email: str) -> dict:
 
         user.verification_resend_count += 1  # Increase the manual resend count
         user.verification_email_last_requested_at = current_time  # Record the resend request time
-
+        user.verification_token_jti = None  # Invalidate the previously generated verification token immediately
+        
         db.commit()  # Save the email job and user updates together
 
         return {"message": "Verification email queued successfully"}  # Return the success response
@@ -223,37 +158,50 @@ def resend_verification_email(db: Session, email: str) -> dict:
         db.rollback()  # Undo uncommitted database changes
         raise  # Pass the original error to the caller
     
-def verify_user_email(db: Session, token: str) -> str:  # Verify the user's email using the token.
-    email = verify_email_token(token)  # Decode the token and extract the email address.
 
-    user = db.query(User).filter(  # Start querying the user from the database.
-    User.email == email  # Find the user matching the verified email.
-    ).with_for_update().populate_existing().first()  # Lock the user row and refresh its database values.
+#Function purpose: verify_user_email() validates the 
+# verification link and marks the user's email as verified.
 
-    if not user:  # Check whether the user exists.
-        raise ValueError("User not found")  # Stop if the account does not exist.
+def verify_user_email(db: Session, token: str) -> str:  # Verify the user's email using the token
+    email, token_jti = verify_email_token(token)  # Decode the token and extract its email and unique ID
 
-    if user.is_verified:  # Check whether the email is already verified.
-        return "Email is already verified"  # Avoid verifying the same account again.
+    user = db.query(User).filter(  # Start querying the user from the database
+        User.email == email  # Find the user matching the token's email
+    ).with_for_update().populate_existing().first()  # Lock the user row and refresh its database values
 
-    current_time = datetime.now(timezone.utc)  # Get the current UTC time.
+    if not user:  # Check whether the user exists
+        raise ValueError("User not found")  # Stop if the account does not exist
 
-    if user.verification_expires_at is None or user.verification_expires_at <= current_time:  # Check whether the original 15-minute registration deadline has expired.
-        raise ValueError("Verification window expired. Please register again.")  # Reject verification after the registration deadline.
+    if user.is_verified:  # Check whether the email is already verified
+        return "Email is already verified"  # Avoid verifying the same account again
 
-    user.is_verified = True  # Mark the user's email as verified.
-    user.verification_expires_at = None  # Remove the verification deadline.
+    current_time = datetime.now(timezone.utc)  # Get the current UTC time
 
-    try:  # Attempt to save the verification changes.
-      db.commit()  # Persist the verification status and deadline update.
-      db.refresh(user)  # Reload the updated user from the database.
-    except Exception:  # Handle database errors.
-      db.rollback()  # Roll back the failed transaction and release the row lock.
-      raise  # Propagate the original exception.
+    if (  # Check whether the original registration window has expired
+        user.verification_expires_at is None
+        or user.verification_expires_at <= current_time
+    ):
+        raise ValueError("Verification window expired. Please register again.")  # Reject expired registrations
 
-    return "Email verified successfully"  # Return the success message.
+    if user.verification_token_jti is None:  # Check whether a valid latest token is stored
+        raise ValueError("Verification link is no longer valid. Please request a new one.")  # Reject invalidated tokens
 
-    
+    if user.verification_token_jti != token_jti:  # Compare the received token with the latest stored token
+        raise ValueError("This verification link has been replaced. Please use the latest email.")  # Reject older tokens
+
+    user.is_verified = True  # Mark the user's email as verified
+    user.verification_expires_at = None  # Remove the registration verification deadline
+    user.verification_token_jti = None  # Invalidate the successfully used token
+
+    try:  # Attempt to save the verification changes
+        db.commit()  # Persist the verification status and token invalidation
+        db.refresh(user)  # Reload the updated user from PostgreSQL
+    except Exception:  # Handle database errors
+        db.rollback()  # Roll back the failed transaction and release the row lock
+        raise  # Propagate the original exception
+
+    return "Email verified successfully"  # Return the success message
+
     
 '''
 Validate user credentials and account status.
@@ -263,78 +211,107 @@ Receive the access token and its jti hash.
 Generate a refresh token and store its hash, family_id, and associated access-token jti hash.
 Return the original access and refresh tokens to the client.
 '''
+def login_user(db: Session, email: str, password: str) -> dict:
 
+    try:
+        # STEP 1: Find the user using the email address.
+        user = get_user_by_email(db, email)
 
+        # STEP 2: Stop if the email does not exist.
+        if not user:
+            raise ValueError("Invalid email or password")
 
-def login_user(db: Session, email: str, password: str) -> dict:  # Receives the database session, email and password.
-    try:  # Protect the complete login database transaction.
-        user = get_user_by_email(db, email)  # Finds the user using their email address.
+        # STEP 3: Check whether the entered password is correct.
+        if not verify_password(password, user.password_hash):
+            raise ValueError("Invalid email or password")
 
-        if not user:  # Checks whether the email exists in the database.
-            raise ValueError("Invalid email or password")  # Rejects an unknown email.
+        # STEP 4: Check whether the user verified their email.
+        if not user.is_verified:
+            raise ValueError("Please verify your email before logging in")
 
-        if not verify_password(password, user.password_hash):  # Compares the entered password with the stored hash.
-            raise ValueError("Invalid email or password")  # Rejects an incorrect password.
+        # STEP 5: Check whether the account is active.
+        if not user.is_active:
+            raise ValueError("Your account is inactive")
 
-        if not user.is_verified:  # Checks whether the user has verified their email.
-            raise ValueError("Please verify your email before logging in")  # Prevents unverified users from logging in.
+        # STEP 6: Find the user again and lock their database row.
+        locked_user = db.query(User).filter(
+            User.id == user.id
+        ).with_for_update().populate_existing().first()
 
-        if not user.is_active:  # Checks whether the user account is active.
-            raise ValueError("Your account is inactive")  # Prevents inactive users from logging in.
+        # STEP 7: Stop if the user record no longer exists.
+        if locked_user is None:
+            raise ValueError("User not found")
 
-        locked_user = db.query(User).filter(  # Starts a query for the user who is logging in.
-            User.id == user.id  # Finds the same user by database ID.
-        ).with_for_update().populate_existing().first()  # Locks the row and refreshes database values.
+        # STEP 8: Check the password again using the latest database record.
+        if not verify_password(password, locked_user.password_hash):
+            raise ValueError("Invalid email or password")
 
-        if locked_user is None:  # Checks whether the user still exists.
-            raise ValueError("User not found")  # Stops login if the user record no longer exists.
+        # STEP 9: Check email verification again after locking the record.
+        if not locked_user.is_verified:
+            raise ValueError("Please verify your email before logging in")
 
-        if not verify_password(password, locked_user.password_hash):  # Rechecks the password against the latest database record.
-            raise ValueError("Invalid email or password")  # Rejects login if the password is no longer valid.
+        # STEP 10: Check account status again after locking the record.
+        if not locked_user.is_active:
+            raise ValueError("Your account is inactive")
 
-        if not locked_user.is_verified:  # Rechecks verification after acquiring the lock.
-            raise ValueError("Please verify your email before logging in")  # Prevents login if verification was revoked.
+        # STEP 11: Get the current time in UTC.
+        now = datetime.now(timezone.utc)
 
-        if not locked_user.is_active:  # Rechecks account status after acquiring the lock.
-            raise ValueError("Your account is inactive")  # Prevents login if the account was deactivated.
+        # STEP 12: Generate a unique ID for this login session.
+        family_id = str(uuid.uuid4())
 
-        now = datetime.now(timezone.utc)  # Gets the current UTC time.
-        family_id = str(uuid.uuid4())  # Generates a unique ID for this login session.
-        family_expires_at = now + timedelta(days=30)  # Sets the fixed 30-day session expiry.
+        # STEP 13: Set the maximum lifetime of this session to 30 days.
+        family_expires_at = now + timedelta(days=30)
 
-        token_family = TokenFamily(  # Creates the login-session database record.
-            family_id=family_id,  # Stores the unique session ID.
-            user_id=locked_user.id,  # Associates the session with the locked user.
-            created_at=now,  # Stores when the login session started.
-            expires_at=family_expires_at,  # Stores the fixed 30-day expiry.
+        # STEP 14: Create a new login-session database object.
+        token_family = TokenFamily(
+            family_id=family_id,              # Unique ID for this session.
+            user_id=locked_user.id,           # User who owns this session.
+            created_at=now,                   # Time when the session started.
+            expires_at=family_expires_at,     # Maximum session expiry.
         )
 
-        db.add(token_family)  # Adds the family record to the pending database transaction.
+        # STEP 15: Ask SQLAlchemy to save the session record.
+        db.add(token_family)
 
-        access_token, access_token_id_hash, access_token_expires_at = create_access_token(locked_user.id, family_id)  # Creates the access token and captures its JTI hash and expiry.
+        # STEP 16: Immediately send the pending INSERT to PostgreSQL.
+        # This ensures the family exists before the refresh token references it.
+        # It does not permanently commit the transaction.
+        db.flush()
 
-        refresh_token = save_refresh_token(  # Creates and adds the associated refresh-token record.
-            db,  # Passes the current database session.
-            locked_user.id,  # Passes the locked user's ID.
-            family_id,  # Passes the login session ID.
-            access_token_id_hash,  # Links the refresh token to this access token.
-            access_token_expires_at,  # Passes the access token's expiry time.
-            family_expires_at,  # Enforces the family's maximum lifetime.
+        # STEP 17: Generate an access token for this user and session.
+        # Also receive its JTI hash and expiry time.
+        access_token, access_token_id_hash, access_token_expires_at = create_access_token(
+            locked_user.id,
+            family_id,
         )
 
-        db.commit()  # Saves the family and refresh-token records together.
+        # STEP 18: Create and save the associated refresh-token record.
+        refresh_token = save_refresh_token(
+            db,                           # Current database session.
+            locked_user.id,               # User who owns the token.
+            family_id,                    # Login session associated with it.
+            access_token_id_hash,         # Hash of the access token's JTI.
+            access_token_expires_at,      # Access token expiry time.
+            family_expires_at,            # Maximum session expiry.
+        )
 
-        return {  # Returns the authentication tokens.
-            "access_token": access_token,  # Provides the access token to the client.
-            "refresh_token": refresh_token,  # Provides the refresh token to the client.
-            "token_type": "bearer",  # Identifies the authentication scheme.
+        # STEP 19: Permanently save both database records together.
+        db.commit()
+
+        # STEP 20: Return the tokens to the client.
+        return {
+            "access_token": access_token,    # Token used for protected APIs.
+            "refresh_token": refresh_token,  # Token used to obtain new tokens.
+            "token_type": "bearer",          # Authentication scheme.
         }
 
-    except Exception:  # Handles validation and database failures.
-        db.rollback()  # Reverts pending database changes and releases locks.
-        raise  # Passes the original error to the caller.
+    except Exception:
+        # STEP 21: Undo uncommitted database changes if anything fails.
+        db.rollback()
 
-
+        # STEP 22: Send the original error back to the caller.
+        raise
 
 def save_refresh_token(
     db: Session,  # Database session.
@@ -410,7 +387,17 @@ def refresh_tokens(db: Session, raw_token: str) -> dict:  # Rotate access and re
 
         if token_family.user_id != old_token.user_id:  # Check whether the session belongs to the refresh-token owner.
             raise ValueError("Token family user mismatch")  # Reject inconsistent session ownership.
+        
+        user = db.query(User).filter(  # Retrieve the user who owns this refresh token.
+        User.id == old_token.user_id  # Find the user using the refresh token's user ID.
+        ).with_for_update().populate_existing().first()  # Lock the user row and read its latest database values.
 
+        if user is None:  # Check whether the user account still exists.
+           raise ValueError("User account not found")  # Reject tokens belonging to a deleted account.
+
+        if not user.is_active:  # Check whether the account has been deactivated.
+           raise ValueError("Your account is inactive")  # Reject refresh requests from inactive users.
+         
         if old_token.revoked_at is not None:  # Check whether this refresh token was already used or revoked.
             if token_family.revoked_at is None:  # Check whether the associated session is still active.
                 token_family.revoked_at = current_time  # Revoke the entire session because token reuse was detected.

@@ -17,7 +17,7 @@ from app.models.user import User  # Access user registration information
 
 EMAIL_RETRY_DELAYS = [30, 60, 120, 300, 600]  # Retry after 30 seconds, 1, 2, 5 and 10 minutes
 
-MAX_EMAIL_RETRIES = 5  # Allow a maximum of five automatic retries after the initial attempt
+MAX_EMAIL_RETRIES = 5  # Allow five automatic retries after the initial attempt
 
 
 def get_email_job_user(db: Session, user_id: int) -> User | None:
@@ -41,6 +41,18 @@ def is_registration_valid(user: User) -> bool:
     return user.verification_expires_at > current_time  # Return True only if registration has not expired
 
 
+def is_email_job_valid(email_job: EmailOutbox, user: User) -> bool:
+    """Check whether an email job is eligible for retry."""
+
+    if email_job.email_type == "VERIFICATION":  # Check whether this is a verification email
+        return is_registration_valid(user)  # Require an active registration window
+
+    if email_job.email_type == "PASSWORD_RESET":  # Check whether this is a password-reset email
+        return True  # Do not apply registration expiry to password-reset emails
+
+    return False  # Reject unsupported email types
+
+
 def get_email_retry_delay(retry_count: int) -> int:
     """Calculate the retry delay using the number of failed attempts."""
 
@@ -50,7 +62,6 @@ def get_email_retry_delay(retry_count: int) -> int:
         return EMAIL_RETRY_DELAYS[-1]  # Return the final configured delay as a fallback
 
     return EMAIL_RETRY_DELAYS[retry_index]  # Return the delay corresponding to this retry attempt
-
 
 
 def mark_email_job_failed(
@@ -77,7 +88,7 @@ def mark_email_job_failed(
 
     user = get_email_job_user(db, email_job.user_id)  # Fetch the user associated with this email job
 
-    if user is None or not is_registration_valid(user):  # Check whether the user exists and registration is valid
+    if user is None or not is_email_job_valid(email_job, user):  # Check whether the user and email job are valid
         email_job.status = "FAILED"  # Permanently stop retrying this email
         email_job.published_at = None  # Clear the Redis publication timestamp
         email_job.claimed_by = None  # Clear the dispatcher claim
@@ -91,7 +102,10 @@ def mark_email_job_failed(
 
     next_attempt_at = current_time + timedelta(seconds=retry_delay_seconds)  # Calculate the next retry time
 
-    if next_attempt_at >= user.verification_expires_at:  # Check whether the retry would occur after registration expires
+    if (
+        email_job.email_type == "VERIFICATION"  # Apply registration expiry only to verification emails
+        and next_attempt_at >= user.verification_expires_at  # Check whether retry would happen after registration expires
+    ):
         email_job.status = "FAILED"  # Permanently stop retrying this email
         email_job.published_at = None  # Clear the Redis publication timestamp
         email_job.claimed_by = None  # Clear the dispatcher claim
@@ -103,7 +117,7 @@ def mark_email_job_failed(
 
     email_job.status = "PENDING"  # Return the failed job to PENDING so the dispatcher can retry it
 
-    email_job.next_attempt_at = next_attempt_at  # Schedule the next retry within the registration window
+    email_job.next_attempt_at = next_attempt_at  # Schedule the next retry
 
     email_job.published_at = None  # Allow the dispatcher to publish the job again
 

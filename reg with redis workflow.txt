@@ -1,0 +1,106 @@
+## **Registration to email delivery**
+
+1. **User registers**
+
+   The user submits registration details to the FastAPI registration endpoint.
+
+   `auth.py` receives the request and calls `auth_service.py`.
+2. **Data is stored in PostgreSQL**
+
+   The auth service creates two records:
+   - `users` table: stores the user's account information.
+   - `email_outbox` table: stores an email job for that user.
+
+   The outbox record contains details such as the recipient, email type (`VERIFICATION`), and job status.
+3. **Dispatcher fetches pending email jobs**
+
+   The dispatcher checks PostgreSQL for pending email jobs.
+
+   It claims an eligible job and publishes its ID to a Redis Stream.
+
+   It does not fetch every user and send emails to everyone. It processes jobs that have been created.
+4. **Redis holds the queue**
+
+   Redis Stream acts as a message queue.
+
+   It holds messages containing email job IDs until a worker reads and processes them.
+
+   Redis does not generate or send emails.
+5. **Email worker processes the job**
+
+   The worker reads the message from Redis and uses the job ID to retrieve the actual email job from PostgreSQL.
+
+   It checks the email type and performs the corresponding task.
+
+   For verification, it generates the verification token and prepares the email.
+6. **Email template creates the content**
+
+   The worker calls `email_templates.py`.
+
+   That file creates:
+   - Email subject
+   - Plain-text email body
+   - HTML email body
+7. **Email service sends the email**
+
+   The worker calls `email_service.py`.
+
+   The email service connects to the SMTP server and sends the email to the recipient's email address.
+8. **Email reaches the inbox**
+
+   The recipient's email provider receives the email and places it in the inbox (or potentially spam).
+
+   After successful sending, the worker updates the email job status in PostgreSQL to `SENT`.
+
+## **Complete architecture**
+
+**User registers**
+
+FastAPI → auth.py → auth_service.py
+
+**PostgreSQL**
+
+users table
+
+**PostgreSQL**
+
+email_outbox table
+
+Dispatcher reads pending jobs
+
+**Redis Stream**
+
+Holds email job messages
+
+Email worker reads job ID and fetches job from PostgreSQL
+
+**Email worker**
+
+Processes the email job
+
+**Email templates**
+
+Builds email content
+
+**Email service**
+
+Sends through SMTP
+
+**Recipient's email inbox**
+
+## **One important distinction**
+
+The registration API does not wait for the email to reach the inbox.
+
+It saves the user and email job in PostgreSQL, then returns a response to the user. The dispatcher and worker continue processing separately in the background.
+
+**Remember these responsibilities:**
+
+- PostgreSQL = stores users and email jobs.
+- Dispatcher = moves pending job IDs from PostgreSQL to Redis.
+- Redis = holds messages in a queue.
+- Email worker = processes jobs.
+- Email templates = builds email content.
+- Email service + SMTP = sends the email.
+
+That's the correct mental model of your email architecture.
