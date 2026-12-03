@@ -5,20 +5,30 @@ from sqlalchemy.orm import Session # Import the database session type
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials  # Extract access token from Authorization header
 
 from app.database.session import get_db # Import the function that provides a database session
-from app.schemas.user import UserCreate, UserResponse, UserLogin, Token, ResendVerificationRequest  # Import authentication and resend request schemas
-from app.services.auth_service import (  # Import authentication service functions.
-    register_user,  # Register a new user.
-    login_user,  # Authenticate a user.
-    refresh_tokens,  # Generate new tokens.
-    logout_user,  # Revoke the current device's session.
-    logout_all_devices,  # Revoke all sessions belonging to the authenticated user.
-    verify_user_email,  # Verify a user's email address.
-    resend_verification_email,  # Queue another verification email.
+from app.schemas.user import (
+    UserCreate,
+    UserResponse,
+    UserLogin,
+    Token,
+    ResendVerificationRequest,
+    ForgotPasswordRequest,
+    ResetPasswordRequest,
+)
+from app.services.auth_service import (
+    register_user,
+    login_user,
+    refresh_tokens,
+    logout_user,
+    logout_all_devices,
+    verify_user_email,
+    resend_verification_email,
+    forgot_password,
+    reset_password,
 )
 from app.schemas.refresh_token import RefreshTokenRequest  # Import refresh-token request schema
 from app.api.dependencies import get_current_user  # Identifies the authenticated user from the access token.
 from app.models.user import User  # Imports the user model for the authenticated-user dependency.
-
+from app.services.password_history_service import PasswordReuseError
 
 router=APIRouter(prefix="/auth",tags=["Authentication"]) # Create a router for authentication endpoints
 
@@ -123,3 +133,50 @@ def resend_verification(
         ) from exc    
         
 
+@router.post("/forgot-password")
+def forgot_password_endpoint(
+    data: ForgotPasswordRequest,
+    db: Session = Depends(get_db),
+):
+    # Call the service and receive its result message.
+    message = forgot_password(db, data.email)
+
+    # Return the message selected by the service.
+    return {
+        "message": message
+    }
+
+
+
+@router.post("/reset-password")
+def reset_password_endpoint(
+    data: ResetPasswordRequest,
+    db: Session = Depends(get_db),
+):
+    # Call the service to verify the OTP and change the password.
+    try:
+        reset_password(
+            db=db,
+            email=data.email,
+            otp=data.otp,
+            new_password=data.new_password,
+        )
+
+    # Return the specific reason when the password is being reused.
+    except PasswordReuseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+
+    # Return a generic error when the OTP is invalid, expired or exhausted.
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired password reset OTP",
+        )
+
+    # Confirm that the password was changed successfully.
+    return {
+        "message": "Password has been reset successfully. Please log in again."
+    }

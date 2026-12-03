@@ -13,11 +13,14 @@ Remember these three things:
 - Worker lease = Temporary ownership of the email job.
 '''
 
-
+import hmac  # Create and verify keyed hashes securely
+from app.core.config import settings  # Access the application's secret key
 import asyncio  # Run synchronous SMTP operations without blocking the async worker
 import socket  # Get the machine's hostname
 import logging  # Record worker events
 from uuid import uuid4  # Generate a unique ID for this worker process
+import secrets  # Generate cryptographically secure random tokens
+import hashlib  # Generate SHA-256 hashes of reset tokens
 
 from redis.exceptions import ResponseError  # Handle Redis errors
 from sqlalchemy import select  # Build database SELECT queries
@@ -33,9 +36,13 @@ from app.core.redis_constants import EMAIL_OUTBOX_GROUP  # Get the Redis consume
 from app.database.session import SessionLocal  # Create PostgreSQL database sessions
 from app.models.email_outbox import EmailOutbox  # Access email job records
 from app.models.user import User  # Access user records
+from app.models.password_reset_token import PasswordResetToken  # Access password-reset token records
 
 from app.core.email_tokens import generate_email_token  # Generate verification tokens
-from app.services.email_templates import build_verification_email  # Build verification email content
+from app.services.email_templates import (
+    build_verification_email,  # Builds account-verification emails.
+    build_password_reset_email,  # Builds password-reset emails.
+)
 from app.services.email_service import send_email  # Send emails through SMTP
 
 from app.services.email_retry_service import (
@@ -169,6 +176,118 @@ async def send_verification_email_job(
     return user  # Return the user after the email has been submitted
 
 
+#Function purpose: Generate a secure random token, 
+# calculate its SHA-256 hash, save only the hash in PostgreSQL, 
+# and return the original token for the email.
+#Purpose of this file: It processes email jobs, generates verification or 
+# password-reset tokens, builds email content, and sends emails.
+
+#Purpose of this change: Before generating a new password-reset token, 
+# invalidate all previous unused reset tokens belonging to that user.
+
+def generate_password_reset_otp(
+    db: Session,  # Receive the database session.
+    user: User,  # Receive the user requesting a password reset.
+) -> str:
+    # Lock the user row to prevent simultaneous OTP generation.
+    locked_user = db.query(User).filter(
+        User.id == user.id
+    ).with_for_update().populate_existing().first()
+
+    # Stop if the user no longer exists.
+    if locked_user is None:
+        raise ValueError("User not found")
+
+    # Get the current UTC time after acquiring the user lock.
+    current_time = datetime.now(timezone.utc)
+
+    # Retrieve all previously generated OTP records that are unused.
+    previous_reset_tokens = db.query(PasswordResetToken).filter(
+        PasswordResetToken.user_id == locked_user.id,
+        PasswordResetToken.used_at.is_(None),
+    ).order_by(
+        PasswordResetToken.id
+    ).with_for_update().populate_existing().all()
+
+    # Invalidate every previous unused OTP.
+    for previous_token in previous_reset_tokens:
+        previous_token.used_at = current_time
+
+    # Generate a cryptographically secure six-digit OTP.
+    raw_otp = f"{secrets.randbelow(1_000_000):06d}"
+
+    # Create an HMAC-SHA256 hash using the application's secret key.
+    otp_hash = hmac.new(
+        settings.SECRET_KEY.encode("utf-8"),
+        raw_otp.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+    # Set the OTP expiry to five minutes from now.
+    expires_at = current_time + timedelta(minutes=5)
+
+    # Create the new password-reset OTP database record.
+    reset_token_record = PasswordResetToken(
+        otp_hash=otp_hash,
+        user_id=locked_user.id,
+        expires_at=expires_at,
+        attempt_count=0,
+    )
+
+    # Add the OTP record to the database session.
+    db.add(reset_token_record)
+
+    # Send the INSERT to PostgreSQL without committing yet.
+    db.flush()
+
+    # Return the original OTP for the email.
+    return raw_otp
+
+'''Function purpose: This new function will:
+1. Fetch the user associated with the email job.
+2. Generate a password-reset token.
+3. Save the token hash in PostgreSQL.
+4. Build the password-reset email.
+5. Commit the database transaction.
+6. Send the email through SMTP.'''
+
+
+async def send_password_reset_email_job(
+    db: Session,  # Receive the database session.
+    email_job: EmailOutbox,  # Receive the password-reset email job.
+) -> User:
+    # Find and lock the user associated with this email job.
+    user = get_email_job_user(db, email_job.user_id)
+
+    # Stop if the user no longer exists.
+    if user is None:
+        raise ValueError("User associated with email job was not found")
+
+    # Generate a new six-digit OTP and save its hash in PostgreSQL.
+    raw_otp = generate_password_reset_otp(db, user)
+
+    # Build the password-reset email containing the OTP.
+    subject, body, html_body = build_password_reset_email(
+        user,
+        raw_otp,
+    )
+
+    # Save the OTP record before attempting email delivery.
+    db.commit()
+
+    # Run the blocking SMTP operation in a separate thread.
+    await asyncio.to_thread(
+        send_email,
+        email_job.recipient,
+        subject,
+        body,
+        html_body,
+    )
+
+    # Return the user after the email has been submitted.
+    return user
+
+
 
 #Purpose: Records that SMTP successfully accepted the email and updates the user's latest successful verification email timestamp.
 
@@ -188,7 +307,8 @@ def mark_email_job_sent(  # Define a function to mark an email job as successful
     email_job.worker_id = None  # Clear the worker identity
     email_job.worker_lease_expires_at = None  # Clear the worker lease
 
-    user.verification_email_last_sent_at = current_time  # Record the user's latest successful verification email delivery
+    if email_job.email_type == "VERIFICATION":
+        user.verification_email_last_sent_at = current_time
 
     db.commit()  # Save both updates in the same database transaction
 
@@ -271,9 +391,17 @@ async def process_email_message(
     )  # Start the heartbeat while SMTP is processing the email
 
     try:
-        user = await send_verification_email_job(db, email_job)  # Send the verification email
+        
+        if email_job.email_type == "VERIFICATION":  # Check whether this is a verification email.
+            user = await send_verification_email_job(db, email_job)  # Send the verification email.
 
-        mark_email_job_sent(db, email_job, user)  # Mark the job as SENT after successful sending
+        elif email_job.email_type == "PASSWORD_RESET":  # Check whether this is a password-reset email.
+            user = await send_password_reset_email_job(db, email_job)  # Send the password-reset email.
+
+        else:
+            raise ValueError(f"Unsupported email type: {email_job.email_type}")  # Reject unknown email types.
+
+        mark_email_job_sent(db, email_job, user)  # Mark the email job as successfully sent.
 
     except Exception as exc:
         db.rollback()  # Roll back unfinished database changes
@@ -446,6 +574,10 @@ async def renew_worker_lease(outbox_id: int) -> None:
             db.close()  # Always close the heartbeat's database session
 
 
+
 #Purpose: We have created run_email_worker(), but Python needs an entry point to start that function when we run the worker file directly.
 if __name__ == "__main__":  # Check whether this file is being run directly
-    asyncio.run(run_email_worker())  # Start the asynchronous email worker loop    
+    asyncio.run(run_email_worker())  # Start the asynchronous email worker loop  
+    
+    
+      

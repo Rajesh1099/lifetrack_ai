@@ -6,7 +6,8 @@ The flow is:
 3. Business logic: The service uses that session to query, insert, update or delete records in PostgreSQL.
 4. After the request: FastAPI runs the cleanup in get_db() and closes the session.
 '''
-
+import hmac
+from app.core.config import settings
 from datetime import datetime, timedelta, timezone  # Provides timezone-aware time and deadline calculations
 import logging  # Provides application logging
 logger = logging.getLogger(__name__)  # Creates a logger for this service module
@@ -22,6 +23,12 @@ from app.models.revoked_access_token import RevokedAccessToken  # Imports revoke
 from app.models.user import User  # Imports the User database model
 from app.models.refresh_token import RefreshToken  # Imports the refresh-token database model
 from app.models.email_outbox import EmailOutbox  # Imports the email outbox model
+from app.models.password_reset_token import PasswordResetToken  # Access password-reset token records.
+
+from app.services.password_history_service import (
+    validate_password_not_reused,
+    save_current_password_to_history,
+)
 
 from app.schemas.user import UserCreate  # Imports the registration request schema
 
@@ -544,6 +551,228 @@ def logout_all_devices(db: Session, user_id: int) -> dict:  # Accepts the databa
     except Exception:  # Handles failures during logout-all.
         db.rollback()  # Reverts uncommitted database changes.
         raise  # Passes the original error to the API layer.
+
+
+#Function purpose: Handle a user's password-reset request.
+'''It will:
+1. Receive the email address.
+2. Search for the user in PostgreSQL.
+3. If the account exists, create a PASSWORD_RESET email job.
+4. Commit the job so the dispatcher can publish it to Redis.
+5. Return the same generic response whether the account exists or not. '''
+
+def forgot_password(db: Session, email: str) -> str:
+    try:
+        # Find the account using the submitted email.
+        user = get_user_by_email(db, email)
+
+        # Return the generic message if the account does not exist or is not eligible.
+        if user is None or not user.is_active or not user.is_verified:
+            return "If an account exists, password-reset instructions will be sent to its registered email address."
+
+        # Lock the user row to prevent simultaneous requests bypassing rate limits.
+        locked_user = db.query(User).filter(
+            User.id == user.id
+        ).with_for_update().populate_existing().first()
+
+        # Recheck the account after acquiring the database lock.
+        if locked_user is None or not locked_user.is_active or not locked_user.is_verified:
+            db.rollback()
+            return "If an account exists, password-reset instructions will be sent to its registered email address."
+
+        # Get the current UTC time.
+        current_time = datetime.now(timezone.utc)
+
+        # Calculate the beginning of the rolling 24-hour window.
+        window_start = current_time - timedelta(hours=24)
+
+        # Count all password-reset requests created in the last 24 hours.
+        recent_request_count = db.query(EmailOutbox).filter(
+            EmailOutbox.user_id == locked_user.id,
+            EmailOutbox.email_type == "PASSWORD_RESET",
+            EmailOutbox.created_at >= window_start,
+        ).count()
+
+        # Find the latest password-reset request within the same window.
+        latest_request = db.query(EmailOutbox).filter(
+            EmailOutbox.user_id == locked_user.id,
+            EmailOutbox.email_type == "PASSWORD_RESET",
+            EmailOutbox.created_at >= window_start,
+        ).order_by(
+            EmailOutbox.created_at.desc(),
+            EmailOutbox.id.desc(),
+        ).first()
+
+        # Check whether the 60-second cooldown has been reached.
+        if latest_request is not None:
+            elapsed_seconds = (
+                current_time - latest_request.created_at
+            ).total_seconds()
+
+            if elapsed_seconds < 60:
+                db.rollback()
+                return "Please wait 60 seconds before requesting another password-reset email."
+
+        # Check whether five requests have already been made within 24 hours.
+        if recent_request_count >= 5:
+            db.rollback()
+            return "The password-reset request limit has been reached. Please try again after 24 hours."
+
+        # Create a password-reset email job.
+        email_job = EmailOutbox(
+            user_id=locked_user.id,
+            recipient=locked_user.email,
+            email_type="PASSWORD_RESET",
+        )
+
+        # Add the email job to the database session.
+        db.add(email_job)
+
+        # Save the job so the dispatcher can publish it to Redis.
+        db.commit()
+
+        # Return the generic success message.
+        return "If an account exists, password-reset instructions will be sent to its registered email address."
+
+    except Exception:
+        # Undo unfinished database changes if something fails.
+        db.rollback()
+
+        # Pass the original error to the API layer.
+        raise
+
+#Purpose of this function: Validate the reset link, change the user's password, 
+# invalidate all outstanding reset links, and log the user out from every device.
+
+def reset_password(
+    db: Session,
+    email: str,
+    otp: str,
+    new_password: str,
+) -> None:
+    # Start a transaction so password-reset changes remain consistent.
+    try:
+        # Find the account using the submitted email address.
+        user_reference = db.query(User).filter(
+            User.email == email
+        ).first()
+
+        # Reject the request if the account does not exist.
+        if user_reference is None:
+            raise ValueError("Invalid or expired password reset OTP")
+
+        # Remember the user ID before acquiring database locks.
+        user_id = user_reference.id
+
+        # Lock active refresh tokens first to maintain the existing lock order.
+        refresh_token_records = db.query(RefreshToken).filter(
+            RefreshToken.user_id == user_id,
+            RefreshToken.revoked_at.is_(None),
+        ).order_by(
+            RefreshToken.id
+        ).with_for_update().populate_existing().all()
+
+        # Lock active token families.
+        token_families = db.query(TokenFamily).filter(
+            TokenFamily.user_id == user_id,
+            TokenFamily.revoked_at.is_(None),
+        ).order_by(
+            TokenFamily.family_id
+        ).with_for_update().populate_existing().all()
+
+        # Lock the user record.
+        user = db.query(User).filter(
+            User.id == user_id
+        ).with_for_update().populate_existing().first()
+
+        # Reject unavailable accounts.
+        if user is None or not user.is_active or not user.is_verified:
+            raise ValueError("Password reset is not available for this account")
+
+        # Lock all unused OTP records belonging to this user.
+        reset_tokens = db.query(PasswordResetToken).filter(
+            PasswordResetToken.user_id == user_id,
+            PasswordResetToken.used_at.is_(None),
+        ).order_by(
+            PasswordResetToken.id
+        ).with_for_update().populate_existing().all()
+
+        # Get the latest unused OTP record.
+        reset_token = reset_tokens[-1] if reset_tokens else None
+
+        # Reject requests when no unused OTP exists.
+        if reset_token is None:
+            raise ValueError("Invalid or expired password reset OTP")
+
+        # Get the current UTC time.
+        current_time = datetime.now(timezone.utc)
+
+        # Reject an expired OTP.
+        if reset_token.expires_at <= current_time:
+            raise ValueError("Invalid or expired password reset OTP")
+
+        # Reject an OTP that has already reached its attempt limit.
+        if reset_token.attempt_count >= 5:
+            raise ValueError("Invalid or expired password reset OTP")
+
+        # Generate the HMAC hash of the submitted OTP.
+        submitted_otp_hash = hmac.new(
+            settings.SECRET_KEY.encode("utf-8"),
+            otp.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+        # Compare hashes securely without ordinary string comparison.
+        if not hmac.compare_digest(
+            submitted_otp_hash,
+            reset_token.otp_hash,
+        ):
+            # Increase the failed-attempt count.
+            reset_token.attempt_count += 1
+
+            # Invalidate the OTP after five incorrect attempts.
+            if reset_token.attempt_count >= 5:
+                reset_token.used_at = current_time
+
+            # Commit the failed attempt so rollback cannot undo the count.
+            db.commit()
+
+            # Return an error after saving the failed attempt.
+            raise ValueError("Invalid or expired password reset OTP")
+
+        # Reject the new password if it matches the current or previous three passwords.
+        validate_password_not_reused(db, user, new_password)
+
+        # Save the current password hash before replacing it.
+        save_current_password_to_history(db, user)
+
+        # Store the newly hashed password.
+        user.password_hash = hash_password(new_password)
+
+        # Mark every unused OTP for this user as used.
+        for token_record in reset_tokens:
+            token_record.used_at = current_time
+
+        # Revoke every active refresh token for this user.
+        for refresh_token in refresh_token_records:
+            refresh_token.revoked_at = current_time
+
+        # Revoke every active token family, invalidating existing access tokens.
+        for token_family in token_families:
+            token_family.revoked_at = current_time
+
+        # Save the password change and all revocations together.
+        db.commit()
+
+    # Roll back unfinished changes if any operation fails.
+    except Exception:
+        db.rollback()
+        raise
+
+
+
+
+   
 
       
     
