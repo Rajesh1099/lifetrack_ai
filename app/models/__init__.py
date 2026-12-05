@@ -6,3 +6,4 @@ from app.models.token_family import TokenFamily  # Registers the login-session m
 from app.models.email_outbox import EmailOutbox  # Register the email outbox model
 from app.models.password_reset_token import PasswordResetToken
 from app.models.password_history import PasswordHistory
+from app.models.email_change_token import EmailChangeToken  # Register email-change OTP model

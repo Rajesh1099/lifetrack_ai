@@ -1,4 +1,5 @@
 # auth_service.py will handle registration, login, and authentication logic.
+#Registration, login, token management, logout, password reset, etc.
 '''
 The flow is:
 1. API layer: FastAPI calls get_db() and obtains a database session.
@@ -39,8 +40,9 @@ from app.core.tokens import (  # Imports login token functions
     create_refresh_token,
     hash_refresh_token,
 )
-from app.core.email_tokens import verify_email_token  # Imports email verification token validation
+import secrets  # Generates cryptographically secure random OTPs.
 
+from app.models.email_verification_otp import EmailVerificationOTP  # Imports email-verification OTP records.
 
 def get_user_by_email(db: Session, email: str) -> User | None:  # Receives the database session and email.
     return db.query(User).filter(User.email == email).first()  # Finds and returns the matching user.
@@ -105,6 +107,66 @@ def register_user(db: Session, user_data: UserCreate) -> User:  # Handle user re
         raise  # Preserve the original exception.
 
 
+
+def generate_email_verification_otp(
+    db: Session,  # Receive the database session.
+    user: User,  # Receive the user whose email must be verified.
+) -> str:
+    # Lock the user row to prevent simultaneous OTP generation.
+    locked_user = db.query(User).filter(
+        User.id == user.id
+    ).with_for_update().populate_existing().first()
+
+    # Stop if the user no longer exists.
+    if locked_user is None:
+        raise ValueError("User not found")
+
+    # Get the current UTC time after acquiring the user lock.
+    current_time = datetime.now(timezone.utc)
+
+    # Retrieve all previous unused email-verification OTP records.
+    previous_otps = db.query(EmailVerificationOTP).filter(
+        EmailVerificationOTP.user_id == locked_user.id,
+        EmailVerificationOTP.used_at.is_(None),
+    ).order_by(
+        EmailVerificationOTP.id
+    ).with_for_update().populate_existing().all()
+
+    # Invalidate every previous unused email-verification OTP.
+    for previous_otp in previous_otps:
+        previous_otp.used_at = current_time
+
+    # Generate a cryptographically secure six-digit OTP.
+    raw_otp = f"{secrets.randbelow(1_000_000):06d}"
+
+    # Create an HMAC-SHA256 hash using the application's secret key.
+    otp_hash = hmac.new(
+        settings.SECRET_KEY.encode("utf-8"),
+        raw_otp.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+    # Set the OTP expiry to five minutes from now.
+    expires_at = current_time + timedelta(minutes=5)
+
+    # Create the new email-verification OTP database record.
+    verification_otp_record = EmailVerificationOTP(
+        otp_hash=otp_hash,
+        user_id=locked_user.id,
+        expires_at=expires_at,
+        attempt_count=0,
+    )
+
+    # Add the OTP record to the database session.
+    db.add(verification_otp_record)
+
+    # Send the INSERT to PostgreSQL without committing yet.
+    db.flush()
+
+    # Return the original OTP for email delivery.
+    return raw_otp
+
+
 #Function purpose: resend_verification_email() checks whether a user 
 # can request another verification email and queues the email job.
 def resend_verification_email(db: Session, email: str) -> dict:
@@ -155,7 +217,6 @@ def resend_verification_email(db: Session, email: str) -> dict:
 
         user.verification_resend_count += 1  # Increase the manual resend count
         user.verification_email_last_requested_at = current_time  # Record the resend request time
-        user.verification_token_jti = None  # Invalidate the previously generated verification token immediately
         
         db.commit()  # Save the email job and user updates together
 
@@ -169,45 +230,132 @@ def resend_verification_email(db: Session, email: str) -> dict:
 #Function purpose: verify_user_email() validates the 
 # verification link and marks the user's email as verified.
 
-def verify_user_email(db: Session, token: str) -> str:  # Verify the user's email using the token
-    email, token_jti = verify_email_token(token)  # Decode the token and extract its email and unique ID
 
-    user = db.query(User).filter(  # Start querying the user from the database
-        User.email == email  # Find the user matching the token's email
-    ).with_for_update().populate_existing().first()  # Lock the user row and refresh its database values
+def verify_user_email(db: Session, email: str, otp: str) -> str:
+    # Find and lock the user row to prevent simultaneous verification requests.
+    user = (
+        db.query(User)
+        .filter(User.email == email)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
 
-    if not user:  # Check whether the user exists
-        raise ValueError("User not found")  # Stop if the account does not exist
+    # Stop if the submitted email does not belong to an account.
+    if user is None:
+        raise ValueError("User not found")
 
-    if user.is_verified:  # Check whether the email is already verified
-        return "Email is already verified"  # Avoid verifying the same account again
+    # Avoid processing an account that is already verified.
+    if user.is_verified:
+        return "Email is already verified"
 
-    current_time = datetime.now(timezone.utc)  # Get the current UTC time
+    # Get the current UTC time for all expiry comparisons.
+    current_time = datetime.now(timezone.utc)
 
-    if (  # Check whether the original registration window has expired
+    # Preserve the original 15-minute registration verification deadline.
+    if (
         user.verification_expires_at is None
         or user.verification_expires_at <= current_time
     ):
-        raise ValueError("Verification window expired. Please register again.")  # Reject expired registrations
+        raise ValueError("Verification window expired. Please register again.")
 
-    if user.verification_token_jti is None:  # Check whether a valid latest token is stored
-        raise ValueError("Verification link is no longer valid. Please request a new one.")  # Reject invalidated tokens
+    # Find the latest unused OTP belonging to this user and lock its row.
+    verification_otp = (
+        db.query(EmailVerificationOTP)
+        .filter(
+            EmailVerificationOTP.user_id == user.id,
+            EmailVerificationOTP.used_at.is_(None),
+        )
+        .order_by(EmailVerificationOTP.id.desc())
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
 
-    if user.verification_token_jti != token_jti:  # Compare the received token with the latest stored token
-        raise ValueError("This verification link has been replaced. Please use the latest email.")  # Reject older tokens
+    # Reject the request if no unused verification OTP exists.
+    if verification_otp is None:
+        raise ValueError("No valid verification OTP found. Please request a new one.")
 
-    user.is_verified = True  # Mark the user's email as verified
-    user.verification_expires_at = None  # Remove the registration verification deadline
-    user.verification_token_jti = None  # Invalidate the successfully used token
+    # Check whether the OTP has expired.
+    if verification_otp.expires_at <= current_time:
+        verification_otp.used_at = current_time
 
-    try:  # Attempt to save the verification changes
-        db.commit()  # Persist the verification status and token invalidation
-        db.refresh(user)  # Reload the updated user from PostgreSQL
-    except Exception:  # Handle database errors
-        db.rollback()  # Roll back the failed transaction and release the row lock
-        raise  # Propagate the original exception
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
 
-    return "Email verified successfully"  # Return the success message
+        raise ValueError("Verification OTP has expired. Please request a new one.")
+
+    # Reject an OTP that has already reached the maximum number of attempts.
+    if verification_otp.attempt_count >= 5:
+        verification_otp.used_at = current_time
+
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+        raise ValueError("Maximum OTP attempts exceeded. Please request a new one.")
+
+    # Generate the HMAC-SHA256 hash of the submitted OTP using the application secret.
+    submitted_otp_hash = hmac.new(
+        settings.SECRET_KEY.encode("utf-8"),
+        otp.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+    # Compare the submitted OTP hash with the hash stored in PostgreSQL.
+    if not hmac.compare_digest(
+        verification_otp.otp_hash,
+        submitted_otp_hash,
+    ):
+        # Increase the failed-attempt counter.
+        verification_otp.attempt_count += 1
+
+        # Invalidate the OTP immediately when the fifth attempt is incorrect.
+        if verification_otp.attempt_count >= 5:
+            verification_otp.used_at = current_time
+
+        try:
+            # Save the failed attempt so it cannot be avoided by retrying.
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+        # Return an appropriate error after saving the attempt count.
+        if verification_otp.attempt_count >= 5:
+            raise ValueError("Maximum OTP attempts exceeded. Please request a new one.")
+
+        raise ValueError("Invalid verification OTP.")
+
+    # Mark the OTP as used so it cannot verify another request.
+    verification_otp.used_at = current_time
+
+    # Activate the user's account after successful OTP verification.
+    user.is_verified = True
+
+    # Remove the original registration verification deadline.
+    user.verification_expires_at = None
+
+    try:
+        # Save the verified account and used OTP together in one transaction.
+        db.commit()
+
+        # Reload the updated user record from PostgreSQL.
+        db.refresh(user)
+
+    except Exception:
+        # Undo database changes if saving verification fails.
+        db.rollback()
+        raise
+
+    # Return the success message to the API endpoint.
+    return "Email verified successfully"
+
 
     
 '''
@@ -524,33 +672,68 @@ def logout_user(db: Session, raw_token: str, access_token: str) -> dict:  # Acce
         db.rollback()  # Reverts uncommitted database changes.
         raise  # Passes the original error to the API layer.
 
+#This helper does not create a new session or token. It invalidates existing sessions.
+def revoke_all_user_sessions(
+    refresh_token_records: list[RefreshToken],
+    token_families: list[TokenFamily],
+    current_time: datetime,
+) -> None:
+    # Revoke every active refresh token.
+    for refresh_token in refresh_token_records:
+        refresh_token.revoked_at = current_time
 
-def logout_all_devices(db: Session, user_id: int) -> dict:  # Accepts the database session and authenticated user's ID.
-    try:  # Starts the database transaction.
-        current_time = datetime.now(timezone.utc)  # Gets the current UTC time.
+    # Revoke every active token family.
+    for token_family in token_families:
+        token_family.revoked_at = current_time
+        
 
-        user = db.query(User).filter(  # Starts a query for the user.
-            User.id == user_id  # Finds the user requesting logout.
-        ).with_for_update().first()  # Locks the user row to synchronize session changes.
 
-        if user is None:  # Checks whether the user exists.
-            raise ValueError("User not found")  # Stops if the user record does not exist.
+def logout_all_devices(db: Session, user_id: int) -> dict:
+    try:
+        # Get the current UTC time for revoking sessions.
+        current_time = datetime.now(timezone.utc)
 
-        token_families = db.query(TokenFamily).filter(  # Starts a query for the user's login sessions.
-        TokenFamily.user_id == user_id,  # Selects only sessions belonging to this user.
-        TokenFamily.revoked_at.is_(None),  # Selects only sessions that are still active.
-        ).with_for_update().populate_existing().all()  # Locks the rows and refreshes their latest database values.
+        # Step 1: Lock all active refresh tokens belonging to this user.
+        refresh_token_records = db.query(RefreshToken).filter(
+            RefreshToken.user_id == user_id,
+            RefreshToken.revoked_at.is_(None),
+        ).order_by(
+            RefreshToken.id
+        ).with_for_update().populate_existing().all()
 
-        for token_family in token_families:  # Iterates through every active login session.
-            token_family.revoked_at = current_time  # Revokes the current session.
+        # Step 2: Lock all active token families belonging to this user.
+        token_families = db.query(TokenFamily).filter(
+            TokenFamily.user_id == user_id,
+            TokenFamily.revoked_at.is_(None),
+        ).order_by(
+            TokenFamily.family_id
+        ).with_for_update().populate_existing().all()
 
-        db.commit()  # Saves all session revocations together.
+        # Step 3: Lock the user record.
+        user = db.query(User).filter(
+            User.id == user_id
+        ).with_for_update().populate_existing().first()
 
-        return {"message": "Successfully logged out from all devices"}  # Confirms logout from all devices.
+        # Stop if the user record does not exist.
+        if user is None:
+            raise ValueError("User not found")
 
-    except Exception:  # Handles failures during logout-all.
-        db.rollback()  # Reverts uncommitted database changes.
-        raise  # Passes the original error to the API layer.
+        # Step 4: Reuse the common session-revocation function.
+        revoke_all_user_sessions(
+            refresh_token_records,
+            token_families,
+            current_time,
+        )
+
+        # Step 5: Save all session revocations together.
+        db.commit()
+
+        return {"message": "Successfully logged out from all devices"}
+
+    except Exception:
+        # Undo database changes if anything fails.
+        db.rollback()
+        raise
 
 
 #Function purpose: Handle a user's password-reset request.

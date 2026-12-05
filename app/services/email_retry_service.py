@@ -49,7 +49,9 @@ def is_email_job_valid(email_job: EmailOutbox, user: User) -> bool:
 
     if email_job.email_type == "PASSWORD_RESET":  # Check whether this is a password-reset email
         return True  # Do not apply registration expiry to password-reset emails
-
+    
+    if email_job.email_type == "EMAIL_CHANGE":  # Check whether this is an email change
+        return True  
     return False  # Reject unsupported email types
 
 

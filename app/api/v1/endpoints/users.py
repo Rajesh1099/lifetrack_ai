@@ -1,10 +1,169 @@
-from fastapi import APIRouter, Depends  # Import API routing and dependency injection
-from app.api.dependencies import get_current_user  # Import current-user authentication
-from app.models.user import User  # Import the User model
-from app.schemas.user import UserResponse  # Import user response schema
 
-router=APIRouter(prefix="/users",tags=["Users"])  # Create users router
+# Purpose: This file contains authenticated user-related API endpoints.
+# It handles profile viewing, profile updates, password changes, and email changes.
 
-@router.get("/me", response_model=UserResponse)  # Create protected current-user endpoint
-def get_my_profile(current_user: User = Depends(get_current_user)):  # Require authentication
-    return current_user  # Return the authenticated user's details
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
+
+# Import authentication dependency to identify the logged-in user.
+from app.api.dependencies import get_current_user
+
+# Import database session dependency.
+from app.database.session import get_db
+
+# Import the User database model.
+from app.models.user import User
+
+# Import account service functions.
+from app.services.account_service import (
+    change_user_password,
+    request_email_change,
+    verify_email_change_otp,
+)
+
+# Import request and response schemas.
+from app.schemas.user import (
+    UserResponse,
+    UserProfileUpdate,
+    ChangePasswordRequest,
+    EmailChangeRequest,
+    EmailChangeVerifyRequest,
+)
+
+# Create the users router.
+router = APIRouter(prefix="/users", tags=["Users"])
+
+
+# Get the authenticated user's profile.
+@router.get("/me", response_model=UserResponse)
+def get_my_profile(
+    current_user: User = Depends(get_current_user),
+):
+    # Return the authenticated user's details.
+    return current_user
+
+
+# Update the authenticated user's profile.
+@router.patch("/me/profile", response_model=UserResponse)
+def update_my_profile(
+    data: UserProfileUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    # Get only the fields explicitly provided by the user.
+    updated_fields = data.model_dump(exclude_unset=True)
+
+    # Apply the supplied changes to the user object.
+    for field, value in updated_fields.items():
+        setattr(current_user, field, value)
+
+    # Save the changes in PostgreSQL.
+    db.commit()
+
+    # Refresh the object with the latest database values.
+    db.refresh(current_user)
+
+    # Return the updated profile.
+    return current_user
+
+
+# Change the authenticated user's password.
+@router.patch("/me/change-password", status_code=status.HTTP_200_OK)
+def change_password(
+    data: ChangePasswordRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        # Change the password and revoke all active sessions.
+        change_user_password(
+            db=db,
+            user_id=current_user.id,
+            current_password=data.current_password,
+            new_password=data.new_password,
+        )
+
+        # Return success after the transaction commits.
+        return {
+            "message": "Password changed successfully. Please log in again."
+        }
+
+    except ValueError as exc:
+        # Return HTTP 400 for validation or password errors.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    except Exception as exc:
+        # Return HTTP 500 for unexpected errors.
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to change password.",
+        ) from exc
+
+
+# Request an OTP to change the authenticated user's email address.
+@router.post("/me/change-email", status_code=status.HTTP_200_OK)
+def change_email(
+    data: EmailChangeRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        # Queue an email-change OTP for the requested new email address.
+        result = request_email_change(
+            db=db,
+            user_id=current_user.id,
+            new_email=str(data.new_email),
+        )
+
+        # Return the service success response.
+        return result
+
+    except ValueError as exc:
+        # Return HTTP 400 for invalid email or resend-limit errors.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    except Exception as exc:
+        # Return HTTP 500 for unexpected errors.
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to process the email-change request.",
+        ) from exc
+
+
+# Verify the OTP and complete the email change.
+@router.post("/me/verify-email-change", status_code=status.HTTP_200_OK)
+def verify_email_change(
+    data: EmailChangeVerifyRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        # Verify the OTP, update the email, and revoke all active sessions.
+        result = verify_email_change_otp(
+            db=db,
+            user_id=current_user.id,
+            otp=data.otp,
+        )
+
+        # Return success after the transaction commits.
+        return result
+
+    except ValueError as exc:
+        # Return HTTP 400 for invalid, expired, or exhausted OTP attempts.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    except Exception as exc:
+        # Return HTTP 500 for unexpected errors.
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to verify the email-change OTP.",
+        ) from exc

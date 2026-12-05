@@ -20,8 +20,6 @@ class Settings(BaseSettings):  # Define all application configuration settings
     SECRET_KEY: str  # Secret key used for JWT signing
     ALGORITHM: str  # JWT signing algorithm
     
-    EMAIL_SECRET_KEY: str  # Secret key used only for email verification tokens
-
     SMTP_HOST: str  # SMTP server address
     SMTP_PORT: int  # SMTP server port
     SMTP_USERNAME: str  # Gmail email address used to send emails

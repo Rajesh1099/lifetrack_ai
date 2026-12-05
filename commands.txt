@@ -16,8 +16,7 @@ python -m app.workers.email_worker
 
 uvicorn app.main:app --reload
 
-"email": "tonystarc1099@gmail.com",
-  "password": "Tony@1234"
+
 
 auth.py will handle HTTP requests and responses.
 

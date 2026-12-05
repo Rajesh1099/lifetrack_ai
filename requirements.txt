@@ -10,3 +10,5 @@ python-jose[cryptography]
 redis
 pytest
 httpx
+disposable-email-domains
+tldextract

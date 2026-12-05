@@ -10,6 +10,7 @@ from app.schemas.user import (
     UserResponse,
     UserLogin,
     Token,
+    VerifyEmailRequest,  # Import the email verification request schema.
     ResendVerificationRequest,
     ForgotPasswordRequest,
     ResetPasswordRequest,
@@ -29,29 +30,62 @@ from app.schemas.refresh_token import RefreshTokenRequest  # Import refresh-toke
 from app.api.dependencies import get_current_user  # Identifies the authenticated user from the access token.
 from app.models.user import User  # Imports the user model for the authenticated-user dependency.
 from app.services.password_history_service import PasswordReuseError
+from app.core.email_validation import check_disposable_email_api
 
 router=APIRouter(prefix="/auth",tags=["Authentication"]) # Create a router for authentication endpoints
 
 bearer_scheme = HTTPBearer()  # Extract Bearer access token from incoming requests
 
-@router.post("/register",response_model=UserResponse,status_code=status.HTTP_201_CREATED) # Define POST /auth/register and its response
-def register(data:UserCreate,db: Session=Depends(get_db)):# Receive request data and inject a database session
-    try:  # Start handling possible registration errors
-        user=register_user(db,data) # Call the service layer to register the user
-        return user # Return the newly registered user
-    except ValueError as exc:  # Catch business validation errors from the service
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))  # Return HTTP 409 for conflicts
-
-@router.get("/verify-email")  # Create an endpoint for email verification
-def verify_email(token: str, db: Session = Depends(get_db)):  # Accept token and database session
-    try:  # Handle verification errors
-        message = verify_user_email(db, token)  # Call the service function
-        return {"message": message}  # Return the verification result
-    except ValueError as exc:  # Catch invalid or expired token errors
-        raise HTTPException(  # Return an HTTP error response
-            status_code=status.HTTP_400_BAD_REQUEST,  # Use HTTP 400 for invalid verification
-            detail=str(exc),  # Send the actual error message
+@router.post(
+    "/register",
+    response_model=UserResponse,
+    status_code=status.HTTP_201_CREATED
+)
+def register(
+    data: UserCreate,
+    db: Session = Depends(get_db)
+):
+    # Check whether SkipSend identifies this email as disposable.
+    if check_disposable_email_api(str(data.email)):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Disposable or temporary email addresses are not allowed."
         )
+
+    try:
+        # Register the user only after the email passes validation.
+        user = register_user(db, data)
+
+        # Return the newly registered user.
+        return user
+
+    except ValueError as exc:
+        # Return HTTP 409 when the email is already registered.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc)
+        )
+
+@router.post("/verify-email")  # Define POST /auth/verify-email.
+def verify_email(
+    data: VerifyEmailRequest,  # Receive and validate email and OTP from the request body.
+    db: Session = Depends(get_db),  # Inject the database session.
+):
+    try:  # Handle verification errors.
+        message = verify_user_email(
+            db,
+            data.email,
+            data.otp,
+        )  # Ask the service to verify the email using the submitted OTP.
+
+        return {"message": message}  # Return the verification result.
+
+    except ValueError as exc:  # Catch invalid, expired, or exhausted OTP errors.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
 
 
 @router.post("/login",response_model=Token)  # Define POST /auth/login and its token response format
@@ -180,3 +214,5 @@ def reset_password_endpoint(
     return {
         "message": "Password has been reset successfully. Please log in again."
     }
+
+

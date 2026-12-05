@@ -1,0 +1,91 @@
+Correct. **The user receives access and refresh tokens only after successfully logging in. Email verification itself does not generate JWT tokens.**
+
+Let's follow the complete LifeTrack AI flow.
+
+## **Complete registration → verification → login flow**
+
+1. **User registers**
+
+   User submits:
+   - First name
+   - Last name
+   - Email
+   - Password
+   - Confirm password
+
+   Backend creates the user in PostgreSQL:
+
+   `is_verified = False`
+
+   An email verification job is queued.
+2. **Verification OTP is generated**
+
+   Your email worker generates a random six-digit OTP.
+
+   Example: `482916`
+   - OTP hash is stored in PostgreSQL.
+   - OTP is sent to the user's email.
+   - OTP expires after five minutes.
+3. **User verifies email**
+
+   User submits their email and OTP.
+
+   Backend checks:
+   - Is the user registered?
+   - Is the registration verification window valid?
+   - Does the OTP match?
+   - Has the OTP expired?
+   - Has it already been used?
+
+   If everything is valid:
+
+   `is_verified = True`
+4. **User logs in**
+
+   User submits:
+   - Email
+   - Password
+
+   Backend checks the credentials and account status.
+
+   It checks that `is_verified = True` before allowing login.
+5. **JWT tokens are generated**
+
+   Only after successful login, your `login_user()` function:
+   1. Creates a TokenFamily record.
+   2. Generates a JWT access token.
+   3. Generates a JWT refresh token.
+   4. Stores the refresh-token hash in PostgreSQL.
+   5. Returns both original tokens to the frontend.
+
+## **When does the user receive which token?**
+
+| Stage                | OTP                     | Access token     | Refresh token         |
+| -------------------- | ----------------------- | ---------------- | --------------------- |
+| Registration         | Generated and emailed   | No               | No                    |
+| Email verification   | Submitted and validated | No               | No                    |
+| Successful login     | Not required            | Yes              | Yes                   |
+| Access token expires | No                      | Expired          | Can renew session     |
+| Refresh request      | No                      | New access token | Rotated refresh token |
+
+## **One important distinction**
+
+Email verification and login are two separate processes.
+
+- **Email verification:** Proves the user controls the registered email address.
+- **Login:** Proves the user knows their password and is allowed to access the account.
+- **JWT tokens:** Allow the authenticated user to access protected APIs.
+
+For example, after successful login, your frontend sends the access token in subsequent API requests:
+
+```
+Authorization: Bearer <access_token>
+```
+
+Your FastAPI dependency `get_current_user()` validates that token and identifies the logged-in user.
+
+**Remember this interview explanation:**
+
+"After registration, users must verify their email using a six-digit OTP. Once verified, they can log in using their credentials. Only after successful authentication does the backend issue JWT access and refresh tokens."
+
+That's exactly the flow we're implementing.

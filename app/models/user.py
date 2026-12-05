@@ -80,8 +80,20 @@ class User(Base):
     nullable=True  # NULL means no resend has been requested
     )
     
-    verification_token_jti: Mapped[str | None] = mapped_column(
-    String(36),  # Store the unique JWT ID (UUID)
-    nullable=True  # Allow existing users to have no token ID
+    # Track the number of email-change OTP resends within the 24-hour window.
+    email_change_resend_count: Mapped[int] = mapped_column(
+        default=0,
+        nullable=False,
     )
-    
+
+    # Store when the current 24-hour resend counting window started.
+    email_change_resend_window_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    # Store when the last email-change OTP was requested.
+    email_change_last_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
