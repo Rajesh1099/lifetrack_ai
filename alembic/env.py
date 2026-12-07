@@ -13,6 +13,7 @@ import app.models.refresh_token  # Register RefreshToken model with SQLAlchemy m
 import app.models.revoked_access_token  # Register RevokedAccessToken model with SQLAlchemy metadata.
 import app.models.password_reset_token  # Register PasswordResetToken model with SQLAlchemy metadata.
 import app.models.email_verification_otp  # Register EmailVerificationOTP model with SQLAlchemy metadata.
+import app.models.google_account
 
 config = context.config  # Get Alembic configuration.
 

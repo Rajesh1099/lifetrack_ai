@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from sqlalchemy import Boolean, DateTime, String, func
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base
 
@@ -13,10 +13,8 @@ class User(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     
     email: Mapped[str] = mapped_column(
-        String(255),
-        unique=True,
-        index=True,
-        nullable=False
+    String(255),
+    nullable=False
     )
     
     first_name: Mapped[str] = mapped_column(
@@ -29,9 +27,11 @@ class User(Base):
             nullable=False
         )
     
-    password_hash: Mapped[str] = mapped_column(
-        String(255),
-        nullable=False
+    # Store the user's application password hash.
+    # None means the user currently uses Google sign-in without an application password.
+    password_hash: Mapped[str | None] = mapped_column(
+    String(255),  # Store the hashed password as text.
+    nullable=True,  # Allow the database field to be empty for Google-only users.
     )
     
     is_active: Mapped[bool] = mapped_column(
@@ -97,3 +97,9 @@ class User(Base):
         DateTime(timezone=True),
         nullable=True,
     )
+    
+    google_account = relationship(
+    "GoogleAccount",
+    back_populates="user",
+    uselist=False, #uselist=False: Tells SQLAlchemy that this relationship returns one GoogleAccount object, not a list.
+)

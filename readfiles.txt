@@ -6,6 +6,12 @@ db.refresh()	Reloads an object with the latest database values	Refresh = Reload
 db.scalars()	Executes a query and extracts selected values/objects	Scalars = Read
 
 
+Remember this:
+- ForeignKey = Database connection.
+- Relationship = Python object connection.
+- Back_populates = Two-way Python relationship.
+- UniqueConstraint = Prevent duplicate ownership.
+
 Important
 - XREADGROUP reads new messages.
 - XAUTOCLAIM recovers abandoned pending messages.
@@ -98,3 +104,18 @@ If SMTP fails at 10:03 AM, the worker can retry. But we must ensure it does not 
 EmailOutbox does not replace your registration or resend functionality. It changes the email delivery mechanism behind both, making it asynchronous, trackable and retryable.
 
 Your existing 60-second cooldown, 5-resend limit and 15-minute registration window remain in place.&#x20;
+
+
+Browser binding is a secret value that connects the Google login attempt to the browser that started it.
+
+It protects LifeTrack AI against Login CSRF, where an attacker tries to make a victim unknowingly log in to the attacker's account.
+Simple example
+Imagine:
+1. You click Continue with Google on LifeTrack AI.
+2. Backend generates a random browser_binding value.
+3. Backend sends that value to your browser as an HttpOnly cookie.
+4. Backend stores its SHA-256 hash in Redis.
+5. You authenticate with Google.
+6. Google redirects your browser to the backend callback.
+7. Backend reads the cookie and hashes it.
+8. Backend compares that hash with the value stored in Redis.

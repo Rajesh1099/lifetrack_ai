@@ -10,5 +10,6 @@ python-jose[cryptography]
 redis
 pytest
 httpx
+google-auth
 disposable-email-domains
 tldextract

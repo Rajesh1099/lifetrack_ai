@@ -62,20 +62,29 @@ def change_user_password(
         if user is None:
             raise ValueError("User not found.")
 
-        # Step 4: Verify that the supplied current password is correct.
+        
+        # Step 4: Check whether this account has an application password.
+        if user.password_hash is None:
+            raise ValueError(
+                "This account uses Google sign-in. "
+                "Use the email and login method replacement workflow to set a password."
+            )
+
+        # Step 5: Verify the supplied current password.
         if not verify_password(current_password, user.password_hash):
             raise ValueError("Current password is incorrect.")
 
-        # Step 5: Prevent reuse of the current password or last three passwords.
+
+        # Step 6: Prevent reuse of the current password or last three passwords.
         validate_password_not_reused(db, user, new_password)
 
-        # Step 6: Save the existing password hash before replacing it.
+        # Step 7: Save the existing password hash before replacing it.
         save_current_password_to_history(db, user)
 
-        # Step 7: Hash the new password and update the user's record.
+        # Step 8: Hash the new password and update the user's record.
         user.password_hash = hash_password(new_password)
 
-        # Step 8: Revoke all active sessions using the reusable helper.
+        # Step 9: Revoke all active sessions using the reusable helper.
         revoke_all_user_sessions(
          refresh_token_records,
          token_families,

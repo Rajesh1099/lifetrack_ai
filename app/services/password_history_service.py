@@ -40,33 +40,38 @@ def validate_password_not_reused(
             )
 
 
+#save_current_password_to_history() saves the old password hash before changing it.
 def save_current_password_to_history(
     db: Session,
     user: User,
 ) -> None:
-    # Save the current password hash before the user's password is changed.
+    # Check whether the user has an existing application password.
+    if user.password_hash is None:
+        return  # Nothing to save for a Google-only user.
+
+    # Create a history record using the user's current password hash.
     password_history = PasswordHistory(
-        user_id=user.id,
-        password_hash=user.password_hash,
+        user_id=user.id,  # Store which user owns this password history record.
+        password_hash=user.password_hash,  # Save the existing password hash.
     )
 
-    # Add the previous password to the current database transaction.
+    # Add the history record to the current database transaction.
     db.add(password_history)
 
-    # Flush so the new history record receives its database ID.
+    # Insert the record without committing the transaction.
     db.flush()
 
     # Retrieve all password history records, newest first.
     password_history_records = db.query(PasswordHistory).filter(
-        PasswordHistory.user_id == user.id
+        PasswordHistory.user_id == user.id  # Only retrieve this user's history.
     ).order_by(
-        PasswordHistory.created_at.desc(),
-        PasswordHistory.id.desc(),
+        PasswordHistory.created_at.desc(),  # Sort by creation time, newest first.
+        PasswordHistory.id.desc(),  # Use ID to resolve matching timestamps.
     ).all()
 
-    # Delete records older than the latest three previous passwords.
+    # Keep only the three most recent previous password records.
     for old_record in password_history_records[3:]:
-        db.delete(old_record)
+        db.delete(old_record)  # Mark older records for deletion.
 
-    # Send the deletions to the database without committing the transaction.
+    # Send the deletion changes to the database without committing.
     db.flush()

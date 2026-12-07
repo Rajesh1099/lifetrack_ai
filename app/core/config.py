@@ -26,7 +26,23 @@ class Settings(BaseSettings):  # Define all application configuration settings
     SMTP_PASSWORD: str  # Gmail app password
     SMTP_FROM_EMAIL: str  # Sender email address
     SMTP_FROM_NAME: str  # Sender display name
+    
     REDIS_URL: str # Redis server connection URL
+    
+    #Identifies your Google OAuth application.
+    GOOGLE_CLIENT_ID: str  # Google OAuth application Client ID.
+    
+    #Allows the backend to authenticate itself when exchanging the authorization code.
+    GOOGLE_CLIENT_SECRET: str  # Google OAuth application Client Secret.
+    
+    #The URL Google redirects to after authentication.
+    GOOGLE_REDIRECT_URI: str  # Backend callback URL registered with Google.
+    
+    GOOGLE_AUTHORIZATION_URL : str
+    
+    GOOGLE_TOKEN_URL: str
+    
+    FRONTEND_BASE_URL: str  # Frontend URL used for browser redirects.
 
     model_config = SettingsConfigDict(  # Configure how settings are loaded
         env_file=Path(__file__).resolve().parents[2] / ".env",  # Load variables from backend/.env

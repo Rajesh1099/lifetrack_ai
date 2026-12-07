@@ -1,8 +1,16 @@
 #auth.py will handle HTTP requests and responses.
 
-from fastapi import APIRouter,Depends,HTTPException,status  # Import API routing, dependency injection, errors, and HTTP status codes
+from fastapi import (
+    APIRouter,  # Create API route groups.
+    Depends,  # Inject dependencies such as database sessions.
+    HTTPException,  # Return HTTP errors.
+    status,  # Use readable HTTP status codes.
+)
+
+from fastapi.responses import RedirectResponse  # Redirect the browser to Google's authorization page.
 from sqlalchemy.orm import Session # Import the database session type
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials  # Extract access token from Authorization header
+from app.core.config import settings
 
 from app.database.session import get_db # Import the function that provides a database session
 from app.schemas.user import (
@@ -25,6 +33,11 @@ from app.services.auth_service import (
     resend_verification_email,
     forgot_password,
     reset_password,
+)
+from fastapi import Cookie
+from app.services.google_oauth_service import (
+    start_google_oauth,
+    _consume_oauth_transaction,
 )
 from app.schemas.refresh_token import RefreshTokenRequest  # Import refresh-token request schema
 from app.api.dependencies import get_current_user  # Identifies the authenticated user from the access token.
@@ -215,4 +228,91 @@ def reset_password_endpoint(
         "message": "Password has been reset successfully. Please log in again."
     }
 
+
+@router.get("/google/login")
+async def google_login():
+    """
+    Start Google OAuth login.
+
+    Set the browser-binding cookie and redirect the browser to Google.
+    """
+    # STEP 1: Start the Google OAuth process.
+    oauth_data = await start_google_oauth()
+    
+    # STEP 2: Create a redirect response to Google's authorization URL.
+    response = RedirectResponse(
+        url=oauth_data["authorization_url"],
+        status_code=302,
+    )
+    
+    # STEP 3: Store the browser-binding secret in an HttpOnly cookie.
+    response.set_cookie(
+        key="google_oauth_browser",
+        value=oauth_data["browser_binding"],
+        httponly=True,  # JavaScript cannot read this cookie.
+        secure=settings.GOOGLE_REDIRECT_URI.startswith("https://"),
+        samesite="lax",  # Allows the cookie on Google's top-level GET callback.
+        max_age=300,  # Cookie expires after five minutes.
+        path=f"{settings.API_V1_PREFIX}/auth/google",
+    )
+
+    # STEP 4: Send the redirect response to the browser.
+    return response #then google login page will come
+
+#Endpoint purpose: google_callback() receives Google's authorization response and validates the 
+# OAuth transaction against Redis and the browser-binding cookie.
+@router.get("/google/callback")
+async def google_callback(
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+    browser_binding: str | None = Cookie(
+        default=None,
+        alias="google_oauth_browser",
+    ),
+):
+    """
+    Handle Google's redirect after the user completes authentication.
+    """
+
+    # STEP 1: Check whether Google returned an authentication error.
+    if error:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Google authentication was cancelled or failed.",
+        )
+
+    # STEP 2: Check whether Google returned both required parameters.
+    if not code or not state:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Google authorization code or state is missing.",
+        )
+
+    try:
+        # STEP 3: Retrieve the temporary transaction from Redis.
+        # This also validates the browser-binding cookie.
+        oauth_transaction = await _consume_oauth_transaction(
+            state=state,
+            browser_binding=browser_binding,
+        )
+
+    except ValueError as exc:
+        # STEP 4: Reject invalid, expired, or mismatched transactions.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    # STEP 5: At this point, the OAuth transaction is validated.
+    # The next step will exchange the authorization code with Google.
+    return {
+        "message": "Google OAuth transaction validated successfully.",
+        "transaction_valid": True,
+    }
+     
+
+#Function purpose: _exchange_google_authorization_code() 
+# sends the authorization code to Google's token endpoint 
+# and receives Google's token response.
 

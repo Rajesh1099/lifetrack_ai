@@ -7,3 +7,5 @@ from app.models.email_outbox import EmailOutbox  # Register the email outbox mod
 from app.models.password_reset_token import PasswordResetToken
 from app.models.password_history import PasswordHistory
 from app.models.email_change_token import EmailChangeToken  # Register email-change OTP model
+# Register the GoogleAccount model so SQLAlchemy and Alembic can discover its table.
+from app.models.google_account import GoogleAccount

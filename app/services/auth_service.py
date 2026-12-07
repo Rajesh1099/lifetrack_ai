@@ -8,6 +8,7 @@ The flow is:
 4. After the request: FastAPI runs the cleanup in get_db() and closes the session.
 '''
 import hmac
+from app.database.locks import lock_email_for_transaction
 from app.core.config import settings
 from datetime import datetime, timedelta, timezone  # Provides timezone-aware time and deadline calculations
 import logging  # Provides application logging
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)  # Creates a logger for this service module
 
 import uuid  # Generates unique login-session IDs
 import hashlib  # Hashes JWT IDs before storing them
-
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError  # Handles database constraint violations
 from sqlalchemy.orm import Session  # Provides the database session type
 
@@ -51,9 +52,17 @@ def get_user_by_email(db: Session, email: str) -> User | None:  # Receives the d
 def register_user(db: Session, user_data: UserCreate) -> User:  # Handle user registration.
     try:  # Protect the complete registration database transaction.
 
-        existing_user = db.query(User).filter(  # Start querying the existing user.
-            User.email == user_data.email  # Find the account matching the submitted email.
-        ).with_for_update().populate_existing().first()  # Lock the existing row and refresh its database values.
+        # Normalize the email before using it in database operations.
+        normalized_email = str(user_data.email).strip().lower()
+
+        # Acquire the transaction-level lock using the normalized email.
+        # Google sign-in must acquire the same lock before checking the user.
+        lock_email_for_transaction(db, normalized_email)
+        
+        # Find an existing account using the normalized email.
+        existing_user = db.query(User).filter(
+          func.lower(User.email) == normalized_email
+        ).with_for_update().populate_existing().first()
 
         if existing_user:  # Check whether an account already exists.
             if existing_user.is_verified:  # Check whether the existing account is verified.
@@ -66,7 +75,7 @@ def register_user(db: Session, user_data: UserCreate) -> User:  # Handle user re
             db.flush()  # Execute the deletion without committing the transaction.
 
         new_user = User(  # Create a new user database object.
-            email=user_data.email,  # Store the user's email.
+            email=normalized_email,  # Always store registration emails in lowercase.
             first_name=user_data.first_name,  # Store the first name.
             last_name=user_data.last_name,  # Store the last name.
             password_hash=hash_password(user_data.password),  # Hash the password before storing it.
@@ -357,6 +366,63 @@ def verify_user_email(db: Session, email: str, otp: str) -> str:
     return "Email verified successfully"
 
 
+
+def create_user_session(db: Session, user_id: int) -> dict:
+    """
+    Create a LifeTrack AI login session for an authenticated user.
+
+    This function creates the token family, access token, and refresh token.
+    The calling function is responsible for committing or rolling back.
+    """
+
+    # STEP 1: Get the current time in UTC.
+    now = datetime.now(timezone.utc)
+
+    # STEP 2: Generate a unique ID for this login session.
+    family_id = str(uuid.uuid4())
+
+    # STEP 3: Set the maximum lifetime of this session to 30 days.
+    family_expires_at = now + timedelta(days=30)
+
+    # STEP 4: Create the login-session database object.
+    token_family = TokenFamily(
+        family_id=family_id,  # Unique identifier for this session.
+        user_id=user_id,  # User who owns this session.
+        created_at=now,  # Time when the session started.
+        expires_at=family_expires_at,  # Maximum session expiry.
+    )
+
+    # STEP 5: Add the session record to the database transaction.
+    db.add(token_family)
+
+    # STEP 6: Execute the pending INSERT without permanently committing.
+    db.flush()
+
+    # STEP 7: Generate the LifeTrack AI access token.
+    # Also receive its associated JTI hash and expiry time.
+    access_token, access_token_id_hash, access_token_expires_at = create_access_token(
+        user_id,
+        family_id,
+    )
+
+    # STEP 8: Generate and store the associated refresh-token record.
+    refresh_token = save_refresh_token(
+        db,  # Current database session.
+        user_id,  # User who owns the token.
+        family_id,  # Login session associated with the token.
+        access_token_id_hash,  # Hash of the access token's JTI.
+        access_token_expires_at,  # Access token expiry time.
+        family_expires_at,  # Maximum session expiry.
+    )
+
+    # STEP 9: Return the original tokens to the calling function.
+    return {
+        "access_token": access_token,  # Token used for protected APIs.
+        "refresh_token": refresh_token,  # Token used to obtain new tokens.
+        "token_type": "bearer",  # Authentication scheme.
+    }
+
+
     
 '''
 Validate user credentials and account status.
@@ -376,96 +442,67 @@ def login_user(db: Session, email: str, password: str) -> dict:
         if not user:
             raise ValueError("Invalid email or password")
 
-        # STEP 3: Check whether the entered password is correct.
-        if not verify_password(password, user.password_hash):
-            raise ValueError("Invalid email or password")
+        # STEP 3: Check whether this account has an application password.
+        if user.password_hash is None:
+            raise ValueError(
+        "This account uses Google sign-in. Please continue with Google."
+        )
 
-        # STEP 4: Check whether the user verified their email.
+        # STEP 4: Check whether the entered password is correct.
+        if not verify_password(password, user.password_hash):
+           raise ValueError("Invalid email or password")
+
+        # STEP 5: Check whether the user verified their email.
         if not user.is_verified:
             raise ValueError("Please verify your email before logging in")
 
-        # STEP 5: Check whether the account is active.
+        # STEP 6: Check whether the account is active.
         if not user.is_active:
             raise ValueError("Your account is inactive")
 
-        # STEP 6: Find the user again and lock their database row.
+        # STEP 7: Find the user again and lock their database row.
         locked_user = db.query(User).filter(
             User.id == user.id
         ).with_for_update().populate_existing().first()
 
-        # STEP 7: Stop if the user record no longer exists.
+        # STEP 8: Stop if the user record no longer exists.
         if locked_user is None:
             raise ValueError("User not found")
 
-        # STEP 8: Check the password again using the latest database record.
-        if not verify_password(password, locked_user.password_hash):
-            raise ValueError("Invalid email or password")
+        # STEP 9: Check whether the latest user record has an application password.
+        if locked_user.password_hash is None:
+            raise ValueError(
+        "This account uses Google sign-in. Please continue with Google."
+        )
 
-        # STEP 9: Check email verification again after locking the record.
+        # STEP 10: Verify the password again using the latest database record.
+        if not verify_password(password, locked_user.password_hash):
+           raise ValueError("Invalid email or password")
+
+        # STEP 11: Check email verification again after locking the record.
         if not locked_user.is_verified:
             raise ValueError("Please verify your email before logging in")
 
-        # STEP 10: Check account status again after locking the record.
+        # STEP 12: Check account status again after locking the record.
         if not locked_user.is_active:
             raise ValueError("Your account is inactive")
 
-        # STEP 11: Get the current time in UTC.
-        now = datetime.now(timezone.utc)
+        
+        # STEP 13: Create the user's LifeTrack AI login session.
+        # This generates the access token and refresh token.
+        session_tokens = create_user_session(db, locked_user.id)
 
-        # STEP 12: Generate a unique ID for this login session.
-        family_id = str(uuid.uuid4())
-
-        # STEP 13: Set the maximum lifetime of this session to 30 days.
-        family_expires_at = now + timedelta(days=30)
-
-        # STEP 14: Create a new login-session database object.
-        token_family = TokenFamily(
-            family_id=family_id,              # Unique ID for this session.
-            user_id=locked_user.id,           # User who owns this session.
-            created_at=now,                   # Time when the session started.
-            expires_at=family_expires_at,     # Maximum session expiry.
-        )
-
-        # STEP 15: Ask SQLAlchemy to save the session record.
-        db.add(token_family)
-
-        # STEP 16: Immediately send the pending INSERT to PostgreSQL.
-        # This ensures the family exists before the refresh token references it.
-        # It does not permanently commit the transaction.
-        db.flush()
-
-        # STEP 17: Generate an access token for this user and session.
-        # Also receive its JTI hash and expiry time.
-        access_token, access_token_id_hash, access_token_expires_at = create_access_token(
-            locked_user.id,
-            family_id,
-        )
-
-        # STEP 18: Create and save the associated refresh-token record.
-        refresh_token = save_refresh_token(
-            db,                           # Current database session.
-            locked_user.id,               # User who owns the token.
-            family_id,                    # Login session associated with it.
-            access_token_id_hash,         # Hash of the access token's JTI.
-            access_token_expires_at,      # Access token expiry time.
-            family_expires_at,            # Maximum session expiry.
-        )
-
-        # STEP 19: Permanently save both database records together.
+        # STEP 14: Permanently save the session and refresh-token records.
         db.commit()
 
-        # STEP 20: Return the tokens to the client.
-        return {
-            "access_token": access_token,    # Token used for protected APIs.
-            "refresh_token": refresh_token,  # Token used to obtain new tokens.
-            "token_type": "bearer",          # Authentication scheme.
-        }
+        # STEP 15: Return the original tokens to the client.
+        return session_tokens
 
     except Exception:
-        # STEP 21: Undo uncommitted database changes if anything fails.
+        # STEP 16: Undo uncommitted database changes if anything fails.
         db.rollback()
 
-        # STEP 22: Send the original error back to the caller.
+        # STEP 17: Send the original error back to the caller.
         raise
 
 def save_refresh_token(
@@ -752,7 +789,12 @@ def forgot_password(db: Session, email: str) -> str:
         # Return the generic message if the account does not exist or is not eligible.
         if user is None or not user.is_active or not user.is_verified:
             return "If an account exists, password-reset instructions will be sent to its registered email address."
-
+        
+        # Check whether the account has an application password.
+        # Google-only users must use Google sign-in instead of password reset.
+        if user.password_hash is None:
+            return "If an account exists, password-reset instructions will be sent to its registered email address."
+        
         # Lock the user row to prevent simultaneous requests bypassing rate limits.
         locked_user = db.query(User).filter(
             User.id == user.id
@@ -871,6 +913,11 @@ def reset_password(
         # Reject unavailable accounts.
         if user is None or not user.is_active or not user.is_verified:
             raise ValueError("Password reset is not available for this account")
+        
+        # Check whether the account has an application password.
+        # Google-only users cannot create a password through password reset.
+        if user.password_hash is None:
+           raise ValueError("Invalid or expired password reset OTP")
 
         # Lock all unused OTP records belonging to this user.
         reset_tokens = db.query(PasswordResetToken).filter(

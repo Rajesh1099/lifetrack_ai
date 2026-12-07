@@ -1,0 +1,617 @@
+**We will implement Google OAuth as a separate login method, not as a replacement for the existing LifeTrack AI authentication system.** Google will verify the user's identity; LifeTrack AI will manage the user's account, email, password, sessions, and data.
+
+Below is the complete proposed design, including the registration flow, login flow, email changes, adding passwords, account linking, restrictions, security rules, and database design.
+
+# **1. Our final authentication design**
+
+LifeTrack AI will support two authentication methods:
+
+## **LifeTrack AI – Login methods**
+
+**Option 1: Continue with Google**
+
+OAuth
+
+Sign in using an existing Google account. No LifeTrack AI password required.
+
+**Option 2: Email and Password**
+
+Sign in using a verified email address and a password created for LifeTrack AI. Supports Gmail and other supported email providers.
+
+A user can have:
+
+| Account configuration | Google | Email/password |
+| --------------------- | ------ | -------------- |
+| Google only           | Yes    | No             |
+| Google + password     | Yes    | Yes            |
+| Email/password only   | No     | Yes            |
+
+Both methods access the same LifeTrack AI account.
+
+**Important:** A Google account does not have to end in `@gmail.com`. Google also supports accounts registered using other email addresses. We should validate the Google identity rather than trust the domain alone. If we deliberately restrict the Google option to Gmail addresses, that is an additional product restriction, not a Google OAuth requirement.
+
+# **2. How Google OAuth works**
+
+[OAuth and OpenID Connect. We often confuse OIDC and OAuth, as… | by Anamika Aggarwal | Medium](https://images.openai.com/static-rsc-4/6RF2eHYuO6HKTcLbbI2rYuTJiG8xbjpwJ81AUW_XUXTUOePR7rnDjXLL9_5-CSS8HWgHayVlw0GCMkRnzVSKmM7dUCPnBGOv4X0VMQ0rz8NYtpF4BMVT39h3H7TmHC_lYBIn3DSliqKQ-YsKAQZtruGeipbq3l1ZEMk0aWDh7oc?purpose=inline)
+
+[medium.com](https://medium.com/%40anamikagg07/oauth-and-openid-connect-1def117ee947?utm_source=chatgpt.com)
+
+There are three main participants:
+
+1. **User:** The person trying to log in.
+2. **LifeTrack AI:** Our FastAPI backend and frontend.
+3. **Google:** The identity provider that verifies the user's Google account.
+
+The basic process:
+
+1. User clicks Continue with Google.
+2. LifeTrack AI redirects the user to Google's authentication page.
+3. User selects their Google account.
+4. Google asks for consent where applicable.
+5. Google redirects the user back to our application with an authorization code.
+6. Our backend exchanges that code with Google.
+7. Google returns tokens.
+8. Our backend validates Google's ID token.
+9. LifeTrack AI identifies the user or creates a new account.
+10. LifeTrack AI issues its own access and refresh tokens.
+
+**Important distinction:** Google tokens and LifeTrack AI tokens are different. We must never use a Google access token as our application's access token.
+
+# **3. Complete new-user registration flow**
+
+Suppose a new user has `rajesh@gmail.com`.
+
+## **Google registration**
+
+1. **User clicks Continue with Google**
+
+   No registration form or password required.
+2. **Google authenticates the user**
+
+   User selects their Google account.
+3. **Google redirects to LifeTrack AI**
+
+   Backend receives the authorization response.
+4. **Backend validates Google's identity**
+
+   Verify token signature, issuer, audience, expiry and verified email.
+5. **Check whether the Google identity already exists**
+
+   Look up Google's unique `sub` identifier.
+6. **Create a new LifeTrack AI account**
+
+   Create the user and link the Google identity.
+7. **Issue LifeTrack AI tokens**
+
+   Use our existing access-token and refresh-token architecture.
+
+Registration complete
+
+For a Google-only user:
+
+- No password is created.
+- No application email-verification OTP is needed for the initial Google registration, because we validate Google's `email_verified` claim.
+- The account is marked verified according to our account-verification policy.
+- Notifications go to the user's current LifeTrack AI primary email.
+
+# **4. Existing email/password user logs in using Google**
+
+This is one of the most important scenarios.
+
+Suppose:
+
+- Existing LifeTrack AI email: `rajesh@gmail.com`
+- Existing login: Email and password.
+- User later clicks Continue with Google using the same email.
+
+We must avoid creating duplicate accounts.
+
+Recommended flow:
+
+1. Google authenticates the user.
+2. Backend validates the Google ID token.
+3. Backend checks whether the Google `sub` is already linked.
+4. If not linked, backend checks whether the verified Google email matches an existing LifeTrack AI account.
+5. If it matches, do not automatically link the accounts based on email alone.
+6. Require the user to authenticate to the existing LifeTrack AI account before linking Google.
+7. Save the Google identity against the existing user ID.
+
+After linking, the user can log in using either method.
+
+**Security rule:** Matching email addresses alone should not be sufficient proof to take over or link an existing account.
+
+# **5. Existing Google user logs in again**
+
+Suppose the user already registered using Google.
+
+Next time:
+
+1. User clicks Continue with Google.
+2. Google authenticates the user.
+3. Backend validates the token.
+4. Backend looks up the Google `sub`.
+5. Backend finds the associated LifeTrack AI user.
+6. Backend issues our existing access and refresh tokens.
+
+No new user record is created.
+
+# **6. Change email address**
+
+This is the account behaviour we discussed in detail.
+
+Suppose the current account is:
+
+- Google identity: `rajesh@gmail.com`
+- LifeTrack AI primary email: `rajesh@gmail.com`
+- Login method: Google only.
+
+The user wants to change it to `rajesh1@gmail.com`.
+
+There are two distinct possibilities.
+
+## **Scenario A: New email belongs to another Google account**
+
+The user wants to use Google login with `rajesh1@gmail.com`.
+
+## **Replace Google login**
+
+1. Authenticate using the existing Google identity.
+2. Choose Change Email / Google Account.
+3. Authenticate with the new Google account.
+4. Validate the new Google identity and verified email.
+5. Check that the new Google identity is not linked to another LifeTrack AI account.
+6. Replace the old primary email and Google identity in one transaction.
+7. Revoke all existing sessions.
+8. Require login again using the new Google account.
+
+Old Google login disconnected
+
+We do not need an additional OTP to the new address if we have successfully validated its Google identity and `email_verified=true`.
+
+## **Scenario B: New email is not being used as a Google login**
+
+For example:
+
+- Old email: `rajesh@gmail.com`
+- New email: `tony@rediffmail.com`
+
+The user wants to stop using the old Google account and use email/password instead.
+
+Recommended flow:
+
+1. User authenticates with their existing Google account.
+2. Enters `tony@rediffmail.com`.
+3. Creates a password and confirms it.
+4. LifeTrack AI sends an OTP to the new email.
+5. User verifies the OTP.
+6. Backend creates the email/password login method and updates the primary email.
+7. Backend disconnects the old Google identity in the same transaction.
+8. Revoke all active sessions.
+9. User logs in using `tony@rediffmail.com` and the newly created password.
+
+**Important:** We must not disconnect the old Google identity until the new login method has been successfully verified and established. Otherwise, the user could lose access to the account.
+
+# **7. Add Email and Password to a Google-only account**
+
+This is a separate feature from changing email.
+
+Suppose the user currently has:
+
+- Google login: `rajesh@gmail.com`
+- No LifeTrack AI password.
+
+The user wants to add email/password login while keeping Google.
+
+Flow:
+
+1. User logs in using Google.
+2. Opens Account Settings.
+3. Selects Add Email and Password.
+4. Enters an email address.
+5. Creates a password.
+6. Confirms the password.
+7. Verifies the email using OTP.
+8. Backend adds the email/password credentials to the existing account.
+9. Google login remains connected.
+
+Now the user can use either Google or email/password.
+
+We should distinguish two actions in the UI:
+
+- **Change primary email:** Replace the existing email and potentially replace the login identity.
+- **Add email/password login:** Add another authentication method without removing Google.
+
+# **8. Remove Google login**
+
+A user who has both Google and email/password can choose to disconnect Google.
+
+Requirements:
+
+- Require recent authentication.
+- Verify that email/password login is already active.
+- Ensure at least one working login method remains.
+- Disconnect the Google identity.
+- Revoke sessions as appropriate.
+- Preserve the LifeTrack AI account and all data.
+
+A user cannot remove their only login method.
+
+# **9. Database design**
+
+We should keep Google identity separate from the LifeTrack AI user record.
+
+This is important because the user's email can change, but Google's stable identity identifier is separate.
+
+I recommend the following structure.
+
+## **A. Existing&#x20;**`users`**&#x20;table**
+
+We already have this table.
+
+Relevant fields:
+
+| Field         | Purpose                        |
+| ------------- | ------------------------------ |
+| id            | LifeTrack AI user ID           |
+| email         | Current primary email          |
+| password_hash | Nullable for Google-only users |
+| is_verified   | Account verification status    |
+| is_active     | Account status                 |
+| first_name    | User's first name              |
+| last_name     | User's last name               |
+
+`password_hash` must be nullable for Google-only accounts. We need to check the existing model and database constraints before changing anything.
+
+## **B. New&#x20;**`google_accounts`**&#x20;table**
+
+Recommended
+
+| Field      | Purpose                                         |
+| ---------- | ----------------------------------------------- |
+| id         | Google-account record ID                        |
+| user_id    | LifeTrack AI user ID                            |
+| google_sub | Google's unique, stable user identifier         |
+| email      | Email returned by Google at the time of linking |
+| created_at | When the identity was linked                    |
+| updated_at | Last update timestamp                           |
+
+Important database constraints:
+
+- `google_sub` must be unique.
+- `user_id` should be unique if we allow only one Google identity per LifeTrack AI account.
+- `user_id` must reference the existing users table.
+- Deleting a Google link must not delete the LifeTrack AI user.
+
+Why store `google_sub`?
+
+Because email addresses can change. Google's `sub` is the stable identifier we should use to recognize the same Google account.
+
+## **C. Existing password handling**
+
+We do not need a separate password table for the initial implementation.
+
+We can use the existing `users.password_hash`, provided it supports nullable passwords and our password-history requirements remain intact.
+
+For Google-only users:
+
+```
+password_hash = NULL
+```
+
+For email/password users:
+
+```
+password_hash = securely hashed password
+```
+
+Never store plaintext passwords.
+
+# **10. Google OAuth security restrictions**
+
+These are mandatory backend checks, not optional UI validations.
+
+| Security check              | Why it matters                              |
+| --------------------------- | ------------------------------------------- |
+| Validate token signature    | Prevent forged tokens                       |
+| Validate issuer             | Ensure token came from Google               |
+| Validate audience           | Ensure token was issued for our application |
+| Validate expiration         | Reject expired tokens                       |
+| Validate `email_verified`   | Require Google's verified email claim       |
+| Validate `sub`              | Identify the correct Google account         |
+| Validate OAuth `state`      | Prevent CSRF attacks                        |
+| Validate OIDC `nonce`       | Protect against replay of ID tokens         |
+| Use HTTPS                   | Protect credentials and tokens in transit   |
+| Use Authorization Code flow | Avoid exposing tokens in browser redirects  |
+| Use PKCE                    | Protect authorization-code exchange         |
+| Do not trust frontend email | Frontend values can be modified             |
+| Enforce database uniqueness | Prevent duplicate Google identity links     |
+
+We should request only the OpenID Connect scopes we need:
+
+- `openid`
+- `email`
+- `profile`
+
+We do not need access to the user's Gmail inbox, contacts, Google Drive, or calendar.
+
+# **11. Other restrictions and edge cases**
+
+These rules should be implemented and tested.
+
+| Situation                                | Expected behaviour                               |
+| ---------------------------------------- | ------------------------------------------------ |
+| User clicks Google login twice           | Do not create duplicate accounts                 |
+| Google returns unverified email          | Reject Google registration/login                 |
+| Expired ID token                         | Reject                                           |
+| Invalid token signature                  | Reject                                           |
+| Unknown Google identity                  | Create account only if registration is allowed   |
+| Google identity already linked           | Log in to its existing account                   |
+| Google email matches another user        | Require secure account linking                   |
+| New email already registered             | Reject the email change                          |
+| Google identity already linked elsewhere | Reject the link                                  |
+| User tries to remove their only login    | Reject                                           |
+| User changes email                       | Preserve all existing account data               |
+| User changes password                    | Revoke all active sessions                       |
+| User changes email                       | Revoke all active sessions                       |
+| Google account disconnected              | Its identity becomes available for a future link |
+| User deletes their LifeTrack AI account  | Follow the separate account-deletion process     |
+
+Also:
+
+- Never automatically merge two LifeTrack AI accounts.
+- Never move medical records, reminders, or other user data just because two accounts share an email address.
+- Never delete a user record when removing a Google login method.
+- Rate-limit OAuth initiation and callback failures.
+- Log security-sensitive account changes without logging passwords, OTPs, or raw tokens.
+
+# **12. LifeTrack AI token architecture**
+
+We already have an authentication system. We should reuse it.
+
+**Google authentication**
+
+**Google OAuth validation**
+
+Establishes Google identity
+
+**LifeTrack AI account lookup / creation**
+
+Finds the existing user or creates a new user
+
+**Existing auth service**
+
+Creates our access token and refresh token
+
+**Authenticated LifeTrack AI user**
+
+Existing APIs, permissions, sessions and account data
+
+We will preserve the existing design:
+
+- Access tokens.
+- Refresh tokens.
+- Token families.
+- Refresh-token rotation.
+- Reuse detection.
+- Logout current device.
+- Logout all devices.
+- Session revocation.
+
+Google OAuth should not create a second token-management system.
+
+# **13. Proposed API endpoints**
+
+These are proposed endpoints; we will confirm exact naming when we inspect the existing router structure.
+
+| Method | Endpoint                        | Purpose                      |
+| ------ | ------------------------------- | ---------------------------- |
+| GET    | `/auth/google/login`            | Start Google OAuth           |
+| GET    | `/auth/google/callback`         | Handle Google callback       |
+| GET    | `/users/me/login-methods`       | View connected login methods |
+| POST   | `/users/me/google/link`         | Link another Google identity |
+| DELETE | `/users/me/google/unlink`       | Disconnect Google            |
+| POST   | `/users/me/add-password`        | Add email/password login     |
+| POST   | `/users/me/change-email`        | Request email change         |
+| POST   | `/users/me/verify-email-change` | Verify new email             |
+
+The existing change-email endpoints can be extended rather than unnecessarily duplicated.
+
+# **14. Implementation order**
+
+We should not build everything at once. This is the order I recommend.
+
+## **Google OAuth implementation plan**
+
+1. **Review existing authentication code**
+
+   Inspect User model, auth service, JWT creation, session management, routers and settings.
+
+   Start here
+2. **Google OAuth configuration**
+
+   Google Cloud project, OAuth consent configuration, client ID, client secret, redirect URI and environment variables.
+3. **Database model and migration**
+
+   Create `GoogleAccount` and make sure password hash supports Google-only users.
+4. **Google OAuth service**
+
+   Authorization Code flow, state, nonce, PKCE and token validation.
+5. **Google registration and login APIs**
+
+   Existing Google user login and new Google user registration.
+6. **Secure account linking**
+
+   Link Google to an existing email/password account without creating duplicates.
+7. **Add email/password login**
+
+   Password creation, confirmation, OTP verification and existing password security rules.
+8. **Change email and replace login method**
+
+   Verify new identity or email/password method before disconnecting the old Google identity.
+9. **Disconnect and account recovery**
+
+   Ensure at least one usable login method remains.
+10. **Testing and security review**
+
+    Test success, failure, duplicate accounts, expired tokens, concurrent requests and session revocation.
+
+# **15. Final decisions we should follow**
+
+| Requirement                                  | Final decision                                   |
+| -------------------------------------------- | ------------------------------------------------ |
+| Google-only registration                     | No password                                      |
+| Google-only email verification               | Google verified identity                         |
+| Google-only notifications                    | Current LifeTrack AI primary email               |
+| Add password                                 | Optional                                         |
+| Password confirmation                        | Required when creating password                  |
+| Other email providers                        | Supported for email/password login               |
+| Google identity                              | Identified using Google `sub`                    |
+| Change primary email                         | Verify new identity/address first                |
+| Old Google identity                          | Disconnect only after replacement is established |
+| Old account data                             | Preserve                                         |
+| Multiple login methods                       | One LifeTrack AI user account                    |
+| Multiple Google identities                   | One per user initially                           |
+| Active sessions after email/password changes | Revoke all                                       |
+
+# **16. Before implementation: one important decision**
+
+There is one distinction we should settle before coding.
+
+When a Google-only user changes their email, we have two different flows:
+
+**How should the Change Email screen work?**
+
+**Option A – Change Google account**
+
+User authenticates with their new Google account. The old Google identity and primary email are replaced.
+
+**Option B – Change email and choose login method**
+
+User can either authenticate a new Google account or enter another email, create a password, and verify it. The old Google login is removed only after the new method is established.
+
+Confirm design
+
+My recommendation is **Option B**, because it supports Gmail, other Google accounts, and non-Google email addresses with passwords, without forcing users to create a Google account.
+
+Once this is confirmed, we start with the existing `User` model and authentication files. We will inspect your actual code first, explain each file's purpose, and make changes one step at a time.
+
+**Yes, your understanding is mostly correct. The authorization-code exchange happens inside our FastAPI callback endpoint, not in the frontend.**
+
+One correction: the callback does not generate Google's token. It receives the authorization code and exchanges it with Google to obtain tokens.
+
+## **Exact sequence**
+
+## **Google OAuth – Authorization Code Flow**
+
+1. **User clicks Sign in with Google**
+
+   LifeTrack AI frontend starts the login process.
+2. **Redirect to Google**
+
+   Browser navigates to `accounts.google.com`.
+3. **User authenticates and grants consent**
+
+   Google verifies the user and requests consent when required.
+4. **Google redirects to our callback URL**
+
+   Google sends an authorization code and `state`.
+
+   Example: `/auth/google/callback?code=ABC123&state=XYZ`
+5. **FastAPI callback receives the code**
+
+   This is where our backend takes over.
+6. **FastAPI exchanges the authorization code with Google**
+
+   Backend sends the code, client ID, client secret (for a confidential web client), redirect URI and PKCE verifier to Google's token endpoint.
+
+   `https://oauth2.googleapis.com/token`
+7. **Google returns tokens**
+
+   Typically an ID token and access token, and possibly a refresh token depending on the requested access and consent.
+8. **FastAPI validates the ID token**
+
+   Checks signature, issuer, audience, expiry, nonce and verified email.
+9. **FastAPI identifies or creates the LifeTrack AI account**
+
+   Looks up the Google `sub` in PostgreSQL.
+10. **FastAPI generates LifeTrack AI tokens**
+
+    Uses our existing authentication service.
+11. **Browser receives our application session**
+
+    Preferably through secure, HttpOnly cookies, followed by a redirect to the dashboard.
+
+## **Your main doubt: When does the exchange happen?**
+
+It happens at Step 6, inside the callback endpoint.
+
+Here is the simplified interaction:
+
+**Google**
+
+Returns authorization code
+
+Browser redirects to callback
+
+**FastAPI callback endpoint**
+
+Authorization code received
+
+Validates state and retrieves PKCE verifier
+
+Backend-to-Google HTTPS request
+
+**Google token endpoint**
+
+Exchanges authorization code for tokens
+
+Returns tokens to FastAPI
+
+**FastAPI**
+
+Validates identity and creates LifeTrack AI session
+
+Notice that the authorization code travels through the browser to our callback, but the token exchange happens directly between our backend and Google.
+
+## **One important distinction**
+
+There are two different types of tokens:
+
+| Token                      | Generated by | Purpose                                 |
+| -------------------------- | ------------ | --------------------------------------- |
+| Google ID token            | Google       | Proves the user's identity              |
+| Google access token        | Google       | Allows access to authorized Google APIs |
+| LifeTrack AI access token  | Our backend  | Authenticates requests to our APIs      |
+| LifeTrack AI refresh token | Our backend  | Renews our application session          |
+
+We need Google's ID token for login. We do not need Google Drive, Gmail or other Google API permissions.
+
+**So remember this interview point:** The authorization code is exchanged for Google's tokens by the backend callback endpoint through a server-to-server request. The backend then validates Google's identity and issues its own application tokens.
+
+
+Final:
+
+Stage 1: Google verifies the user's identity
+1. User clicks Sign in with Google.
+2. Google authenticates the user.
+3. Google generates an ID token.
+4. FastAPI receives the token through the authorization-code exchange.
+5. FastAPI validates Google's token:
+   - Signature
+   - Issuer
+   - Audience
+   - Expiration
+   - email_verified
+   - Google sub
+If validation fails, login is rejected.
+Stage 2: LifeTrack AI authenticates the user
+After Google identity validation:
+1. FastAPI checks PostgreSQL for the Google identity.
+2. If the account exists, it retrieves the existing user.
+3. If it is a new user, it creates a LifeTrack AI account.
+4. It marks the account's email as verified based on Google's verified-email claim.
+5. Our existing authentication service generates:
+   - LifeTrack AI access JWT.
+   - LifeTrack AI refresh token.
+   - Token family and database records.
+6. User enters the dashboard.
