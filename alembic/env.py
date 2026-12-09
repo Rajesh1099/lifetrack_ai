@@ -8,12 +8,18 @@ from sqlalchemy.engine import URL  # Import database URL builder.
 from app.core.config import settings  # Import application settings.
 from app.database.base import Base  # Import shared SQLAlchemy model metadata.
 
-import app.models.user  # Register User model with SQLAlchemy metadata.
-import app.models.refresh_token  # Register RefreshToken model with SQLAlchemy metadata.
-import app.models.revoked_access_token  # Register RevokedAccessToken model with SQLAlchemy metadata.
-import app.models.password_reset_token  # Register PasswordResetToken model with SQLAlchemy metadata.
-import app.models.email_verification_otp  # Register EmailVerificationOTP model with SQLAlchemy metadata.
-import app.models.google_account
+import app.models.user  # Register User model.
+import app.models.refresh_token  # Register RefreshToken model.
+import app.models.revoked_access_token  # Register RevokedAccessToken model.
+import app.models.token_family  # Register TokenFamily model.
+import app.models.password_reset_token  # Register PasswordResetToken model.
+import app.models.password_history  # Register PasswordHistory model.
+import app.models.email_verification_otp  # Register EmailVerificationOTP model.
+import app.models.google_account  # Register GoogleAccount model.
+import app.models.email_outbox  # Register EmailOutbox model.
+import app.models.email_change_token  # Register EmailChangeToken model.
+import app.models.account_deletion_audit  # Register AccountDeletionAudit model.
+import app.models.account_deletion_otp # Register the account-deletion OTP model.
 
 config = context.config  # Get Alembic configuration.
 

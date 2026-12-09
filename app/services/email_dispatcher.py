@@ -3,6 +3,7 @@ The purpose of email_dispatcher.py is to transfer eligible email jobs from Postg
 Think of it as a bridge between PostgreSQL and Redis.
 '''
 
+from app.models.user import User  # Access user records
 
 from sqlalchemy import select,or_, update  # Build SELECT queries, OR conditions, and UPDATE queries  
 
@@ -92,44 +93,59 @@ async def dispatch_pending_email_jobs(
     return published_count  # Return the number of successfully recorded publications
                 
 
+
 def claim_pending_email_jobs(
-    db: Session,  # Receive the PostgreSQL database session
-    batch_size: int = 100  # Claim at most 100 jobs at once
-) -> tuple[list[int], str]:  # Return claimed job IDs and dispatcher ID
+    db: Session,  # Receive the PostgreSQL database session.
+    batch_size: int = 100,  # Claim at most 100 email jobs at once.
+) -> tuple[list[int], str]:  # Return claimed job IDs and dispatcher ID.
 
-    current_time = datetime.now(timezone.utc)  # Get the current UTC time
+    # Get the current UTC time.
+    current_time = datetime.now(timezone.utc)
 
-    dispatcher_id = str(uuid4())  # Generate a unique ID for this dispatcher claim
+    # Generate a unique identity for this dispatcher.
+    dispatcher_id = str(uuid4())
 
-    lease_expiry = current_time + timedelta(minutes=2)  # Set the claim expiry two minutes from now
+    # Give this dispatcher claim a two-minute validity period.
+    lease_expiry = current_time + timedelta(minutes=2)
 
+    # Build a query to find email jobs eligible for publishing.
     statement = (
-        select(EmailOutbox)  # Select email job records
+        select(EmailOutbox)
         .where(
-            EmailOutbox.status == "PENDING",  # Select jobs waiting for processing
-            EmailOutbox.next_attempt_at <= current_time,  # Select jobs ready for processing
-            EmailOutbox.published_at.is_(None),  # Select jobs not yet published to Redis
+            EmailOutbox.status == "PENDING",  # Only select pending jobs.
+            EmailOutbox.next_attempt_at <= current_time,  # Only select jobs whose retry time has arrived.
+            EmailOutbox.published_at.is_(None),  # Only select jobs not currently published.
             or_(
-                EmailOutbox.claimed_by.is_(None),  # Select jobs that have never been claimed
-                EmailOutbox.claim_expires_at <= current_time  # Select jobs whose previous claim expired
-            )
+                EmailOutbox.claimed_by.is_(None),  # Include jobs without an existing claim.
+                EmailOutbox.claim_expires_at <= current_time,  # Include jobs with expired claims.
+            ),
         )
-        .order_by(EmailOutbox.created_at.asc())  # Select older jobs first
-        .limit(batch_size)  # Limit the number of selected jobs
-        .with_for_update(skip_locked=True)  # Lock selected rows and skip rows locked by other dispatchers
+        # Lock jobs in a consistent order to avoid inconsistent multi-row locking.
+        .order_by(
+            EmailOutbox.created_at.asc(),
+            EmailOutbox.id.asc(),
+        )
+        .limit(batch_size)  # Limit the number of jobs claimed in this batch.
+        .with_for_update(skip_locked=True)  # Skip jobs locked by another dispatcher.
+        .execution_options(populate_existing=True)  # Refresh existing SQLAlchemy objects.
     )
 
-    jobs = db.scalars(statement).all()  # Execute the query and retrieve selected jobs
+    # Execute the query and retrieve the locked email jobs.
+    jobs = db.scalars(statement).all()
 
-    job_ids = [job.id for job in jobs]  # Collect job IDs before committing
+    # Collect job IDs before committing the transaction.
+    job_ids = [job.id for job in jobs]
 
-    for job in jobs:  # Assign every selected job to this dispatcher
-        job.claimed_by = dispatcher_id  # Record which dispatcher owns this job
-        job.claim_expires_at = lease_expiry  # Record when this claim expires
+    # Assign the selected jobs to this dispatcher.
+    for job in jobs:
+        job.claimed_by = dispatcher_id  # Record the dispatcher identity.
+        job.claim_expires_at = lease_expiry  # Record when its claim expires.
 
-    db.commit()  # Save the claims in PostgreSQL and release row locks
+    # Save all claims and release the database row locks.
+    db.commit()
 
-    return job_ids, dispatcher_id  # Return claimed job IDs and dispatcher identity
+    # Return the claimed job IDs and dispatcher identity.
+    return job_ids, dispatcher_id
 
 
 
@@ -170,72 +186,122 @@ async def run_email_dispatcher() -> None:
 
 
 
+
 def recover_stuck_processing_email_jobs(db: Session) -> int:
     """
-    Purpose: Recover email jobs abandoned by crashed workers.
+    Recover email jobs abandoned by crashed workers.
 
-    Jobs are recovered when their worker lease has expired
-    or when an older PROCESSING job has no recorded lease.
+    Lock order:
+    1. User
+    2. EmailOutbox
     """
 
-    current_time = datetime.now(timezone.utc)  # Get the current UTC time
+    # Get the current UTC time.
+    current_time = datetime.now(timezone.utc)
 
-    # Find IDs of PROCESSING jobs whose worker lease has expired or is missing
+    # Find IDs of jobs whose worker leases have expired or are missing.
     statement = (
-        select(EmailOutbox.id)  # Select only email job IDs
+        select(EmailOutbox.id)
         .where(
-            EmailOutbox.status == "PROCESSING",  # Find jobs currently being processed
+            EmailOutbox.status == "PROCESSING",
             or_(
-                EmailOutbox.worker_lease_expires_at.is_(None),  # Include jobs without a recorded lease
-                EmailOutbox.worker_lease_expires_at <= current_time  # Include jobs with expired leases
-            )
+                EmailOutbox.worker_lease_expires_at.is_(None),
+                EmailOutbox.worker_lease_expires_at <= current_time,
+            ),
         )
     )
 
-    stuck_job_ids = db.scalars(statement).all()  # Collect the matching job IDs
+    # Collect potentially abandoned job IDs without locking them.
+    stuck_job_ids = db.scalars(statement).all()
 
-    recovered_count = 0  # Count jobs processed by recovery
+    # Count successfully recovered jobs.
+    recovered_count = 0
 
-    for job_id in stuck_job_ids:  # Process each potentially abandoned job separately
+    # Process each potentially abandoned job separately.
+    for job_id in stuck_job_ids:
 
-        # Lock the job and verify that its lease is still expired
-        lock_statement = (
-            select(EmailOutbox)  # Select the complete email job
-            .where(
-                EmailOutbox.id == job_id,  # Select this specific job
-                EmailOutbox.status == "PROCESSING",  # Confirm it is still processing
-                or_(
-                    EmailOutbox.worker_lease_expires_at.is_(None),  # Confirm the lease is still missing
-                    EmailOutbox.worker_lease_expires_at <= current_time  # Confirm the lease is still expired
+        try:
+            # Read the associated User ID without acquiring a row lock.
+            user_id = db.scalar(
+                select(EmailOutbox.user_id)
+                .where(
+                    EmailOutbox.id == job_id,
+                    EmailOutbox.status == "PROCESSING",
                 )
             )
-            .with_for_update(skip_locked=True)  # Lock it without waiting for another process
-            .execution_options(populate_existing=True)  # Refresh its latest database values
-        )
 
-        email_job = db.scalar(lock_statement)  # Fetch and lock the job
+            # Skip if the job no longer exists or is no longer processing.
+            if user_id is None:
+                db.rollback()
+                continue
 
-        if email_job is None:  # Skip if another process changed or locked the job
-            continue
+            # Lock the User first to follow the standard locking order.
+            user = db.scalar(
+                select(User)
+                .where(User.id == user_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
 
-        error = RuntimeError(
-            "Email worker crashed or its processing lease expired"
-        )  # Record why the job is being recovered
+            # Get the current time again after waiting for the User lock.
+            current_time = datetime.now(timezone.utc)
 
-        retry_delay = get_email_retry_delay(
-            email_job.retry_count + 1
-        )  # Calculate the next retry delay
+            # Lock EmailOutbox only after acquiring the User lock.
+            email_job = db.scalar(
+                select(EmailOutbox)
+                .where(
+                    EmailOutbox.id == job_id,
+                    EmailOutbox.status == "PROCESSING",
+                    EmailOutbox.user_id == user_id,
+                    or_(
+                        EmailOutbox.worker_lease_expires_at.is_(None),
+                        EmailOutbox.worker_lease_expires_at <= current_time,
+                    ),
+                )
+                .with_for_update(skip_locked=True)
+                .execution_options(populate_existing=True)
+            )
 
-        mark_email_job_failed(
-            db,
-            email_job,
-            error,
-            retry_delay
-        )  # Apply retry limits, registration expiry and retry scheduling
+            # Skip if another transaction changed or locked the job.
+            if email_job is None:
+                db.rollback()
+                continue
 
-        recovered_count += 1  # Count this recovered job
+            # Record why the email job is being recovered.
+            error = RuntimeError(
+                "Email worker crashed or its processing lease expired"
+            )
 
-    return recovered_count  # Return the number of jobs handled by recovery
+            # Calculate the delay before the next retry.
+            retry_delay = get_email_retry_delay(
+                email_job.retry_count + 1
+            )
+
+            # Apply existing retry limits and scheduling rules.
+            # The User and EmailOutbox locks are already acquired in order.
+            mark_email_job_failed(
+                db,
+                email_job,
+                error,
+                retry_delay,
+            )
+
+            # Count this successfully handled recovery.
+            recovered_count += 1
+
+        except Exception:
+            # Roll back locks and unfinished changes for this job.
+            db.rollback()
+
+            # Log the recovery failure and continue with other jobs.
+            logger.exception(
+                "Failed to recover stuck email job %s",
+                job_id,
+            )
+
+    # Return the number of recovered jobs.
+    return recovered_count
+
 
 
 if __name__ == "__main__":  # Check whether this file is being run directly

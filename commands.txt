@@ -8,6 +8,8 @@ docker start lifetrack-redis
 
 python -m compileall app
 
+http://localhost:8000/api/v1/auth/google/login
+
 python -m app.services.email_dispatcher
 
 python -m app.workers.email_worker

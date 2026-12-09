@@ -1,5 +1,5 @@
 
-# Purpose: This file contains authenticated user-related API endpoints.
+# Users.py : Purpose: This file contains authenticated user-related API endpoints.
 # It handles profile viewing, profile updates, password changes, and email changes.
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -19,7 +19,11 @@ from app.services.account_service import (
     change_user_password,
     request_email_change,
     verify_email_change_otp,
+    permanently_delete_user,  # Verify OTP/email and permanently delete the account.
+    request_account_deletion_otp,  # Queue an account-deletion OTP email.
 )
+
+from app.core.email_validation import check_disposable_email_api
 
 # Import request and response schemas.
 from app.schemas.user import (
@@ -28,6 +32,7 @@ from app.schemas.user import (
     ChangePasswordRequest,
     EmailChangeRequest,
     EmailChangeVerifyRequest,
+    AccountDeletionRequest,
 )
 
 # Create the users router.
@@ -110,6 +115,12 @@ def change_email(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    # Check whether SkipSend identifies this email as disposable.
+    if check_disposable_email_api(str(data.new_email)):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Disposable or temporary email addresses are not allowed."
+        )
     try:
         # Queue an email-change OTP for the requested new email address.
         result = request_email_change(
@@ -167,3 +178,53 @@ def verify_email_change(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to verify the email-change OTP.",
         ) from exc
+ 
+
+@router.post(
+    "/me/delete-account/request-otp",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def request_my_account_deletion_otp(
+    db: Session = Depends(get_db),  # Receive the database session.
+    current_user: User = Depends(get_current_user),  # Identify the authenticated user.
+):
+    try:
+        # Queue an account-deletion OTP email for the logged-in user.
+        result = request_account_deletion_otp(
+            db,
+            current_user.id,
+        )
+
+        # Return the service response.
+        return result
+
+    except ValueError as error:
+        # Return a client error when the request cannot be processed.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(error),
+        )
+
+
+@router.delete("/me", status_code=status.HTTP_204_NO_CONTENT)
+def delete_my_account(
+    request: AccountDeletionRequest,  # Receive OTP and registered email.
+    db: Session = Depends(get_db),  # Get the database session.
+    current_user: User = Depends(get_current_user),  # Identify the logged-in user.
+):
+    try:
+        # Verify the OTP and email, then permanently delete the account.
+        permanently_delete_user(
+            db=db,
+            user_id=current_user.id,
+            otp=request.otp,
+            email=str(request.email),
+        )
+
+    except ValueError as error:
+        # Return HTTP 400 when OTP or email verification fails.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(error),
+        )
+        

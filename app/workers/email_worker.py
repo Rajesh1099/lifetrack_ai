@@ -22,6 +22,8 @@ from uuid import uuid4  # Generate a unique ID for this worker process
 import secrets  # Generate cryptographically secure random tokens
 import hashlib  # Generate SHA-256 hashes of reset tokens
 
+
+
 from redis.exceptions import ResponseError  # Handle Redis errors
 from sqlalchemy import select  # Build database SELECT queries
 from sqlalchemy.orm import Session  # Work with PostgreSQL sessions
@@ -37,11 +39,13 @@ from app.database.session import SessionLocal  # Create PostgreSQL database sess
 from app.models.email_outbox import EmailOutbox  # Access email job records
 from app.models.user import User  # Access user records
 from app.models.password_reset_token import PasswordResetToken  # Access password-reset token records
+from app.models.account_deletion_otp import AccountDeletionOTP  # Access account-deletion OTP records.
 
 from app.services.email_templates import (
-    build_verification_email,  # Builds account-verification emails.
-    build_password_reset_email,  # Builds password-reset emails.
-    build_email_change_email,  # Builds email-change verification emails.
+    build_verification_email,  # Build account-verification emails.
+    build_password_reset_email,  # Build password-reset emails.
+    build_email_change_email,  # Build email-change emails.
+    build_account_deletion_email,  # Build account-deletion confirmation emails.
 )
 from app.services.email_service import send_email  # Send emails through SMTP
 
@@ -116,10 +120,6 @@ def get_email_job(db: Session, outbox_id: int) -> EmailOutbox | None:
     return email_job
 
 
-#Purpose: Before sending an email, the worker must check its PostgreSQL status to avoid sending the same email job twice.
-def is_email_job_pending(email_job: EmailOutbox) -> bool:  # Check whether the email job is pending
-    return email_job.status == "PENDING"  # Return True only when the job is pending
-
 #Function purpose: get_email_job_user() retrieves the user associated with an email job.
 
 def get_email_job_user(db: Session, user_id: int) -> User | None:  # Fetch and lock the user linked to an email job
@@ -141,11 +141,9 @@ Checks whether the original 15-minute registration window is valid.
 Generates a six-digit OTP and stores its HMAC hash in PostgreSQL.
 Commits the OTP before sending the email.
 Sends the raw OTP to the user's email address.'''
-
-
 async def send_verification_email_job(
-    db: Session,  # Receive the database session.
-    email_job: EmailOutbox  # Receive the email job to process.
+    db: Session,
+    email_job: EmailOutbox,
 ) -> User:
     # Find and lock the user associated with this email job.
     user = get_email_job_user(db, email_job.user_id)
@@ -154,16 +152,19 @@ async def send_verification_email_job(
     if user is None:
         raise ValueError("User associated with email job was not found")
 
+    # Do not send verification emails to inactive accounts.
+    if not user.is_active:
+        raise ValueError("User account is inactive")
+
     # Do not send a verification email if the user is already verified.
     if user.is_verified:
         raise ValueError("User email is already verified")
 
-    # Check whether the original 15-minute registration window is still active.
+    # Check whether the original 15-minute registration window is active.
     if not is_registration_valid(user):
-        # Stop processing because the registration verification window expired.
         raise ValueError("Registration verification window has expired")
 
-    # Generate a six-digit OTP and store only its HMAC hash in PostgreSQL.
+    # Generate a six-digit OTP and store its HMAC hash in PostgreSQL.
     raw_otp = generate_email_verification_otp(db, user)
 
     # Prepare the verification email using the raw six-digit OTP.
@@ -173,7 +174,6 @@ async def send_verification_email_job(
     )
 
     # Commit the OTP record before attempting email delivery.
-    # This ensures the OTP is stored even if SMTP delivery fails.
     db.commit()
 
     # Run the blocking SMTP operation in a separate thread.
@@ -265,17 +265,24 @@ def generate_password_reset_otp(
 5. Commit the database transaction.
 6. Send the email through SMTP.'''
 
-
 async def send_password_reset_email_job(
     db: Session,  # Receive the database session.
     email_job: EmailOutbox,  # Receive the password-reset email job.
 ) -> User:
-    # Find and lock the user associated with this email job.
+    # Find and lock the User associated with this email job.
     user = get_email_job_user(db, email_job.user_id)
 
-    # Stop if the user no longer exists.
+    # Stop if the User no longer exists.
     if user is None:
         raise ValueError("User associated with email job was not found")
+
+    # Do not send password-reset emails to inactive accounts.
+    if not user.is_active:
+        raise ValueError("User account is inactive")
+
+    # Do not send password-reset emails to unverified accounts.
+    if not user.is_verified:
+        raise ValueError("User email is not verified")
 
     # Generate a new six-digit OTP and save its hash in PostgreSQL.
     raw_otp = generate_password_reset_otp(db, user)
@@ -286,7 +293,7 @@ async def send_password_reset_email_job(
         raw_otp,
     )
 
-    # Save the OTP record before attempting email delivery.
+    # Commit the OTP record before attempting email delivery.
     db.commit()
 
     # Run the blocking SMTP operation in a separate thread.
@@ -298,32 +305,81 @@ async def send_password_reset_email_job(
         html_body,
     )
 
-    # Return the user after the email has been submitted.
+    # Return the User after the email has been submitted.
     return user
 
 
 #Purpose: Records that SMTP successfully accepted the email and updates the user's latest successful verification email timestamp.
-
-def mark_email_job_sent(  # Define a function to mark an email job as successfully sent
-    db: Session,  # Receive the PostgreSQL database session
-    email_job: EmailOutbox,  # Receive the email job that was sent
-    user: User  # Receive the user whose verification email was sent
+def mark_email_job_sent(
+    db: Session,
+    email_job: EmailOutbox,
 ) -> None:
-    current_time = datetime.now(timezone.utc)  # Get the current UTC time
+    # Get the current UTC time.
+    current_time = datetime.now(timezone.utc)
 
-    email_job.status = "SENT"  # Mark the outbox job as successfully sent
-    email_job.sent_at = current_time  # Record when the email was sent
-    email_job.last_error = None  # Clear any previous delivery error
-    email_job.published_at = None  # Clear the Redis publication timestamp
-    email_job.claimed_by = None  # Clear any dispatcher claim
-    email_job.claim_expires_at = None  # Clear the claim expiry time
-    email_job.worker_id = None  # Clear the worker identity
-    email_job.worker_lease_expires_at = None  # Clear the worker lease
+    # Lock the User row first to maintain the standard locking order.
+    locked_user = db.scalar(
+        select(User)
+        .where(User.id == email_job.user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
 
-    if email_job.email_type == "VERIFICATION":
-        user.verification_email_last_sent_at = current_time
+    # Stop if the associated user no longer exists.
+    if locked_user is None:
+        raise ValueError("User associated with email job was not found")
 
-    db.commit()  # Save both updates in the same database transaction
+    # Lock and refresh the EmailOutbox row after locking the User.
+    locked_email_job = db.scalar(
+        select(EmailOutbox)
+        .where(EmailOutbox.id == email_job.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+    # Stop if the email job no longer exists.
+    if locked_email_job is None:
+        raise ValueError("Email job was not found")
+
+    # Verify that the job is still being processed by this worker.
+    if (
+        locked_email_job.status != "PROCESSING"
+        or locked_email_job.worker_id != WORKER_ID
+    ):
+        raise ValueError(
+            "Worker no longer owns this email job"
+        )
+
+    # Mark the email job as successfully sent.
+    locked_email_job.status = "SENT"
+
+    # Record when the email was successfully submitted to SMTP.
+    locked_email_job.sent_at = current_time
+
+    # Clear any previous delivery error.
+    locked_email_job.last_error = None
+
+    # Clear the Redis publication timestamp.
+    locked_email_job.published_at = None
+
+    # Clear the dispatcher claim.
+    locked_email_job.claimed_by = None
+
+    # Clear the dispatcher claim expiry.
+    locked_email_job.claim_expires_at = None
+
+    # Clear the worker identity because processing is complete.
+    locked_email_job.worker_id = None
+
+    # Clear the worker lease because processing is complete.
+    locked_email_job.worker_lease_expires_at = None
+
+    # Update the user's latest successful verification email timestamp.
+    if locked_email_job.email_type == "VERIFICATION":
+        locked_user.verification_email_last_sent_at = current_time
+
+    # Save the EmailOutbox and User updates in one transaction.
+    db.commit()
 
 
 #Purpose: When a worker successfully processes a Redis message, it must acknowledge that message to Redis.
@@ -354,118 +410,153 @@ def extract_outbox_id(message_data: dict) -> int:  # Extract and validate the Po
 #Function purpose — process_email_message(): It processes one Redis message from beginning to end: 
 # claims the job, 
 # sends the email, records success or failure, and acknowledges the Redis message.
-
 async def process_email_message(
     db: Session,
     message_id: str,
-    message_data: dict
+    message_data: dict,
 ) -> None:
 
+    # Extract the PostgreSQL email job ID from the Redis message.
     try:
-        outbox_id = extract_outbox_id(message_data)  # Extract the email job ID from Redis
+        outbox_id = extract_outbox_id(message_data)
 
     except (ValueError, TypeError):
+        # Log the invalid message so it can be investigated.
         logger.exception("Invalid Redis email message: %s", message_id)
+
+        # Acknowledge the invalid message to prevent repeated processing.
         await acknowledge_email_job(message_id)
         return
 
-    email_job = get_email_job(db, outbox_id)  # Fetch and lock the email job row
+    # Fetch and lock the corresponding EmailOutbox database row.
+    email_job = get_email_job(db, outbox_id)
 
+    # Stop if the database job does not exist.
     if email_job is None:
         logger.warning("Email job %s was not found", outbox_id)
+
+        # Acknowledge the message because there is no job to process.
         await acknowledge_email_job(message_id)
         return
 
-    if email_job.status != "PENDING":  # Only pending jobs can be processed
-        db.rollback()  # Release the row lock
+    # Only process jobs that are still waiting to be sent.
+    if email_job.status != "PENDING":
+        # Release the database transaction and its row lock.
+        db.rollback()
+
+        # Acknowledge messages that do not need processing.
         await acknowledge_email_job(message_id)
         return
 
-    current_time = datetime.now(timezone.utc)  # Get the current UTC time
+    # Save values needed later before committing the transaction.
+    email_type = email_job.email_type
+    retry_count = email_job.retry_count
 
-    email_job.status = "PROCESSING"  # Mark the job as currently being processed
-    email_job.worker_id = WORKER_ID  # Record which worker owns this job
+    # Get the current UTC time.
+    current_time = datetime.now(timezone.utc)
+
+    # Mark the email job as currently being processed.
+    email_job.status = "PROCESSING"
+
+    # Record which worker owns this email job.
+    email_job.worker_id = WORKER_ID
+
+    # Give this worker an initial 60-second processing lease.
     email_job.worker_lease_expires_at = (
         current_time + timedelta(seconds=WORKER_LEASE_SECONDS)
-    )  # Give this worker an initial 60-second lease
+    )
 
-    db.commit()  # Save the processing status and release the row lock
+    # Save the processing status and release the EmailOutbox row lock.
+    db.commit()
 
-    user = get_email_job_user(db, email_job.user_id)  # Fetch the user associated with the job
-
-    if user is None:
-        error = ValueError("User associated with email job was not found")
-        mark_email_job_permanently_failed(db, email_job, error)
-        await acknowledge_email_job(message_id)
-        return
-
+    # Start renewing the worker lease immediately after claiming the job.
     heartbeat_task = asyncio.create_task(
         renew_worker_lease(outbox_id)
-    )  # Start the heartbeat while SMTP is processing the email
+    )
 
     try:
-        
-        if email_job.email_type == "VERIFICATION":  # Check whether this is a verification email.
-            user = await send_verification_email_job(db, email_job)  # Send the verification email.
+        try:
+            # Handle account-verification email jobs.
+            if email_type == "VERIFICATION":
+               await send_verification_email_job(
+               db,
+               email_job,
+            )
 
-        elif email_job.email_type == "PASSWORD_RESET":  # Check whether this is a password-reset email.
-            user = await send_password_reset_email_job(db, email_job)  # Send the password-reset email.
+            elif email_type == "PASSWORD_RESET":
+                await send_password_reset_email_job(
+                db,
+                email_job,
+            )
 
-        elif email_job.email_type == "EMAIL_CHANGE":
-            user = await send_email_change_email_job(db, email_job)
-        else:
-            raise ValueError(f"Unsupported email type: {email_job.email_type}")  # Reject unknown email types.
+            elif email_type == "EMAIL_CHANGE":
+                await send_email_change_email_job(
+                db,
+                email_job,
+            )
+                
+            elif email_type == "ACCOUNT_DELETION":
+                await send_account_deletion_email_job(db, email_job)    
 
-        mark_email_job_sent(db, email_job, user)  # Mark the email job as successfully sent.
+            # Reject email types that this worker does not support.
+            else:
+                raise ValueError(
+                    f"Unsupported email type: {email_type}"
+                )
 
-    except Exception as exc:
-        db.rollback()  # Roll back unfinished database changes
+            # Mark the job as sent after SMTP succeeds.
+            mark_email_job_sent(
+                db,
+                email_job,
+            )
 
-        logger.exception("Email job %s failed", outbox_id)
+        except Exception as exc:
+            # Roll back unfinished database changes after a failure.
+            db.rollback()
 
-        retry_delay = get_email_retry_delay(
-            email_job.retry_count + 1
-        )  # Calculate the next retry delay
+            # Record the email delivery failure.
+            logger.exception(
+                "Email job %s failed",
+                outbox_id,
+            )
 
-        mark_email_job_failed(
-            db,
-            email_job,
-            exc,
-            retry_delay
-        )  # Schedule retry or mark permanently failed
+            # Calculate the delay before the next retry attempt.
+            retry_delay = get_email_retry_delay(
+                retry_count + 1
+            )
+
+            # Schedule another attempt or permanently fail the job.
+            mark_email_job_failed(
+                db,
+                email_job,
+                exc,
+                retry_delay,
+                expected_worker_id=WORKER_ID,
+            )
 
     finally:
-        heartbeat_task.cancel()  # Stop the heartbeat after email processing finishes
+        # Stop the heartbeat when processing finishes or fails.
+        heartbeat_task.cancel()
 
         try:
-            await heartbeat_task  # Wait for the heartbeat task to stop
-        except asyncio.CancelledError:
-            pass  # Cancellation is expected when processing finishes
-        except Exception:
-            logger.exception("Heartbeat task failed for email job %s", outbox_id)
+            # Wait until the heartbeat task has stopped.
+            await heartbeat_task
 
-    await acknowledge_email_job(message_id)  # Acknowledge after recording the result
+        except asyncio.CancelledError:
+            # Heartbeat cancellation is expected here.
+            pass
+
+        except Exception:
+            # Log unexpected errors raised by the heartbeat.
+            logger.exception(
+                "Heartbeat task failed for email job %s",
+                outbox_id,
+            )
+
+    # Acknowledge the Redis message after recording the result.
+    await acknowledge_email_job(message_id)
 
     
-
-#Purpose: When an email job has exhausted its automatic retries, or the user's registration window has expired, we must permanently stop automatic retries for that job.
-#Purpose: Marks an email job as permanently failed when it cannot be retried.
-def mark_email_job_permanently_failed(  # Mark an email job as permanently failed
-    db: Session,  # Receive the PostgreSQL database session
-    email_job: EmailOutbox,  # Receive the email job that cannot be retried
-    error: Exception  # Receive the reason for permanent failure
-) -> None:
-    email_job.status = "FAILED"  # Prevent the dispatcher from retrying this job
-    email_job.last_error = str(error)[:2000]  # Store the failure reason within the database column limit
-    email_job.published_at = None  # Clear the Redis publication timestamp
-    email_job.claimed_by = None  # Clear any dispatcher claim
-    email_job.claim_expires_at = None  # Clear the dispatcher claim expiry
-    email_job.worker_id = None  # Clear the worker identity
-    email_job.worker_lease_expires_at = None  # Clear the worker lease
-
-    db.commit()  # Save the permanent failure status to PostgreSQL
-
-
 '''
 Important
 - XREADGROUP reads new messages.
@@ -618,7 +709,8 @@ def generate_email_change_otp(
                 EmailChangeToken.user_id == user.id,
                 EmailChangeToken.used_at.is_(None),
             )
-            .with_for_update()
+            .order_by(EmailChangeToken.id)  # Lock OTP records in a consistent order.
+            .with_for_update()  # Lock the selected OTP records.
         )
         .scalars()
         .all()
@@ -659,16 +751,25 @@ def generate_email_change_otp(
     return otp
 
 
+
 async def send_email_change_email_job(
     db: Session,  # Receive the database session.
-    email_job: EmailOutbox,  # Receive the email-change job.
+    email_job: EmailOutbox,  # Receive the email-change email job.
 ) -> User:
-    # Find and lock the user associated with this email job.
+    # Find and lock the User associated with this email job.
     user = get_email_job_user(db, email_job.user_id)
 
-    # Stop if the user no longer exists.
+    # Stop if the User no longer exists.
     if user is None:
         raise ValueError("User associated with email job was not found")
+
+    # Do not send email-change emails to inactive accounts.
+    if not user.is_active:
+        raise ValueError("User account is inactive")
+
+    # Do not send email-change emails to unverified accounts.
+    if not user.is_verified:
+        raise ValueError("User email is not verified")
 
     # Generate a new OTP for the requested email address.
     raw_otp = generate_email_change_otp(
@@ -684,10 +785,10 @@ async def send_email_change_email_job(
         raw_otp,
     )
 
-    # Save the OTP record before attempting email delivery.
+    # Commit the OTP record before attempting email delivery.
     db.commit()
 
-    # Send the email without blocking the worker's event loop.
+    # Run the blocking SMTP operation in a separate thread.
     await asyncio.to_thread(
         send_email,
         email_job.recipient,
@@ -696,7 +797,101 @@ async def send_email_change_email_job(
         html_body,
     )
 
-    # Return the user after the email has been submitted.
+    # Return the User after the email has been submitted.
+    return user
+
+
+def generate_account_deletion_otp(db: Session, user: User) -> str:
+    # Get the current UTC time.
+    now = datetime.now(timezone.utc)
+
+    # Lock previous unused account-deletion OTP records for this user.
+    previous_otps = db.execute(
+        select(AccountDeletionOTP)
+        .where(
+            AccountDeletionOTP.user_id == user.id,
+            AccountDeletionOTP.used_at.is_(None),
+        )
+        .order_by(AccountDeletionOTP.id)
+        .with_for_update()
+    ).scalars().all()
+
+    # Mark previous unused OTPs as used so they cannot be reused.
+    for previous_otp in previous_otps:
+        previous_otp.used_at = now
+
+    # Generate a cryptographically secure six-digit OTP.
+    otp = f"{secrets.randbelow(1_000_000):06d}"
+
+    # Create an HMAC-SHA256 hash using the application's secret key.
+    otp_hash = hmac.new(
+        settings.SECRET_KEY.encode("utf-8"),
+        otp.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+    # Create the new OTP database record.
+    account_deletion_otp = AccountDeletionOTP(
+        user_id=user.id,  # Associate the OTP with the account owner.
+        otp_hash=otp_hash,  # Store the hash instead of the actual OTP.
+        expires_at=now + timedelta(minutes=5),  # Expire the OTP after five minutes.
+    )
+
+    # Add the new OTP record to the current database transaction.
+    db.add(account_deletion_otp)
+
+    # Send pending database changes to PostgreSQL without committing.
+    db.flush()
+
+    # Return the original OTP so the email worker can send it.
+    return otp
+
+
+async def send_account_deletion_email_job(
+    db: Session,  # Receive the database session.
+    email_job: EmailOutbox,  # Receive the account-deletion email job.
+) -> User:
+    # Find and lock the User associated with this email job.
+    user = get_email_job_user(db, email_job.user_id)
+
+    # Stop if the User no longer exists.
+    if user is None:
+        raise ValueError("User associated with email job was not found")
+
+    # Do not send account-deletion emails to inactive accounts.
+    if not user.is_active:
+        raise ValueError("User account is inactive")
+
+    # Do not send account-deletion emails to unverified accounts.
+    if not user.is_verified:
+        raise ValueError("User email is not verified")
+
+    # Ensure the recipient is still the user's registered email address.
+    if email_job.recipient.strip().lower() != user.email.strip().lower():
+        raise ValueError("Account-deletion email recipient does not match registered email")
+
+    # Generate a new six-digit OTP and save its hash in PostgreSQL.
+    raw_otp = generate_account_deletion_otp(db, user)
+
+    # Build the account-deletion email containing the OTP.
+    subject, body, html_body = build_account_deletion_email(
+        user,
+        raw_otp,
+    )
+
+    # Commit the OTP record before attempting email delivery.
+    db.commit()
+
+    # Run the blocking SMTP operation in a separate thread.
+    await asyncio.to_thread(
+        send_email,
+        user.email,
+        subject,
+        body,
+        html_body,
+    )
+
+    # Return the User after the email has been submitted.
     return user
 
 

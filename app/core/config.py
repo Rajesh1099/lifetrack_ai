@@ -42,7 +42,13 @@ class Settings(BaseSettings):  # Define all application configuration settings
     
     GOOGLE_TOKEN_URL: str
     
+    
     FRONTEND_BASE_URL: str  # Frontend URL used for browser redirects.
+
+    GOOGLE_OAUTH_HANDOFF_TTL_SECONDS: int  # Lifetime of a one-time Google login handoff code.
+
+    GOOGLE_OAUTH_CALLBACK_PATH: str   # Frontend route that receives the one-time handoff code.
+
 
     model_config = SettingsConfigDict(  # Configure how settings are loaded
         env_file=Path(__file__).resolve().parents[2] / ".env",  # Load variables from backend/.env

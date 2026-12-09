@@ -1,3 +1,8 @@
+'''
+Purpose of this file: Provide reusable PostgreSQL locks to prevent 
+concurrent transactions from interfering with operations 
+involving the same email address or user account.
+'''
 
 """
 Purpose:
@@ -34,4 +39,36 @@ def lock_email_for_transaction(
             """
         ),
         {"email": normalized_email},
+    )
+
+
+
+'''
+Purpose of the new function: Lock a user's database row 
+until the current transaction commits or rolls back. All operations that create, 
+revoke, or modify sessions will acquire this lock first.
+'''
+
+def lock_user_for_transaction(
+    db: Session,
+    user_id: int,
+) -> None:
+    """
+    Lock a user row until the current transaction ends.
+
+    This ensures account and session operations for the same
+    user execute one at a time.
+    """
+
+    # Acquire an exclusive PostgreSQL row lock for this user.
+    db.execute(
+        text(
+            """
+            SELECT id
+            FROM users
+            WHERE id = :user_id
+            FOR UPDATE
+            """
+        ),
+        {"user_id": user_id},
     )

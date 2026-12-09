@@ -347,8 +347,6 @@ def build_password_reset_email(user: User, otp: str) -> tuple[str, str, str]:
 
 
 
-
-
 def build_email_change_email(
     user: User,
     new_email: str,
@@ -464,6 +462,129 @@ def build_email_change_email(
                                     If you did not request this change, secure your
                                     account and contact support. Never share this
                                     code with anyone.
+                                </p>
+                            </td>
+                        </tr>
+
+                        <!-- Footer -->
+                        <tr>
+                            <td align="center" style="background-color:#f8fafc; border-top:1px solid #e2e8f0; padding:22px 15px;">
+                                <p style="color:#475569; font-size:13px; font-weight:600;">
+                                    LifeTrack AI
+                                </p>
+                                <p style="color:#94a3b8; font-size:11px;">
+                                    © {current_year} LifeTrack AI. All rights reserved.
+                                </p>
+                            </td>
+                        </tr>
+
+                    </table>
+                </td>
+            </tr>
+        </table>
+    </body>
+    </html>
+    """)
+
+    # Return the subject, plain-text body, and HTML body.
+    return subject, body, html_body
+
+
+
+def build_account_deletion_email(user: User, otp: str) -> tuple[str, str, str]:
+    # Escape the user's first name before inserting it into HTML.
+    safe_first_name = escape(user.first_name)
+
+    # Get the current year automatically using UTC.
+    current_year = datetime.now(timezone.utc).year
+
+    # Define the email subject.
+    subject = "Confirm your LifeTrack AI account deletion"
+
+    # Build the plain-text email for clients that do not support HTML.
+    body = (
+        f"Hello {user.first_name},\n\n"
+        "We received a request to permanently delete your LifeTrack AI account.\n\n"
+        f"YOUR ACCOUNT DELETION CODE: {otp}\n\n"
+        "Enter this six-digit code to confirm your account deletion.\n"
+        "This code expires in 5 minutes and can only be used once.\n\n"
+        "Your account will be permanently deleted only after you enter this code "
+        "and confirm your registered email address.\n\n"
+        "If you did not request this deletion, ignore this email and keep your account secure.\n\n"
+        f"© {current_year} LifeTrack AI. All rights reserved."
+    )
+
+    # Build the HTML email using the existing LifeTrack AI design.
+    html_body = dedent(f"""
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>LifeTrack AI - Account Deletion</title>
+    </head>
+    <body style="margin:0; padding:0; background-color:#f1f5f9; font-family:Arial,sans-serif; color:#334155;">
+        <table width="100%" cellpadding="0" cellspacing="0" style="background-color:#f1f5f9; padding:35px 12px;">
+            <tr>
+                <td align="center">
+                    <table width="100%" cellpadding="0" cellspacing="0" style="max-width:560px; background-color:#ffffff; border-radius:16px; overflow:hidden;">
+
+                        <!-- Brand header -->
+                        <tr>
+                            <td align="center" style="background-color:#142d4e; padding:35px 20px;">
+                                <h1 style="color:#ffffff; margin:0; font-size:30px;">LifeTrack AI</h1>
+                                <p style="color:#c7d8ed; margin:10px 0 0; font-size:11px; letter-spacing:2.5px;">
+                                    YOUR PERSONAL LIFE ASSISTANT
+                                </p>
+                            </td>
+                        </tr>
+
+                        <!-- Main email content -->
+                        <tr>
+                            <td style="padding:38px 30px 30px;">
+                                <h2 style="color:#991b1b; text-align:center; font-size:25px;">
+                                    Confirm Account Deletion
+                                </h2>
+
+                                <p style="font-size:15px; line-height:1.7;">
+                                    Hello {safe_first_name},
+                                </p>
+
+                                <p style="font-size:15px; line-height:1.8; color:#475569;">
+                                    We received a request to permanently delete your
+                                    LifeTrack AI account. Use the verification code below
+                                    to confirm this request.
+                                </p>
+
+                                <!-- OTP section -->
+                                <div style="margin:25px 0; padding:22px; background-color:#fff1f2; border:1px solid #fecdd3; border-radius:10px; text-align:center;">
+                                    <p style="font-size:12px; color:#9f1239; margin:0 0 12px; letter-spacing:1px;">
+                                        YOUR ACCOUNT DELETION CODE
+                                    </p>
+                                    <p style="font-size:34px; font-weight:bold; letter-spacing:9px; color:#be123c; margin:0;">
+                                        {otp}
+                                    </p>
+                                </div>
+
+                                <!-- Expiry information -->
+                                <p style="color:#64748b; font-size:13px; text-align:center;">
+                                    This code expires in <strong>5 minutes</strong>
+                                    and can only be used once.
+                                </p>
+
+                                <!-- Permanent deletion warning -->
+                                <div style="margin-top:25px; padding:16px; background-color:#fff7ed; border-left:4px solid #f59e0b; border-radius:5px;">
+                                    <p style="color:#9a3412; font-size:13px; line-height:1.7; margin:0;">
+                                        <strong>Important:</strong>
+                                        Your account and its associated data will be
+                                        permanently deleted after successful confirmation.
+                                        This action cannot be undone.
+                                    </p>
+                                </div>
+
+                                <p style="color:#64748b; font-size:13px; line-height:1.8; margin-top:25px;">
+                                    If you did not request this deletion, ignore this email.
+                                    Never share this verification code with anyone.
                                 </p>
                             </td>
                         </tr>

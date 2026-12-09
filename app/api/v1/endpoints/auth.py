@@ -7,8 +7,10 @@ from fastapi import (
     status,  # Use readable HTTP status codes.
 )
 
+from app.database.locks import lock_user_for_transaction  # Lock the user before creating a login session.
 from fastapi.responses import RedirectResponse  # Redirect the browser to Google's authorization page.
-from sqlalchemy.orm import Session # Import the database session type
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials  # Extract access token from Authorization header
 from app.core.config import settings
 
@@ -22,22 +24,28 @@ from app.schemas.user import (
     ResendVerificationRequest,
     ForgotPasswordRequest,
     ResetPasswordRequest,
+    GoogleLoginExchangeRequest,
 )
 from app.services.auth_service import (
-    register_user,
-    login_user,
-    refresh_tokens,
-    logout_user,
-    logout_all_devices,
-    verify_user_email,
-    resend_verification_email,
-    forgot_password,
-    reset_password,
+    register_user,  # Handles new user registration.
+    login_user,  # Handles email/password login.
+    create_user_session,  # Creates access and refresh tokens for a user.
+    refresh_tokens,  # Rotates access and refresh tokens.
+    logout_user,  # Logs out the current session.
+    logout_all_devices,  # Logs out all sessions belonging to a user.
+    verify_user_email,  # Verifies a user's email.
+    resend_verification_email,  # Resends the verification email.
+    forgot_password,  # Handles password-reset requests.
+    reset_password,  # Changes the password using a valid reset OTP.
 )
 from fastapi import Cookie
 from app.services.google_oauth_service import (
     start_google_oauth,
     _consume_oauth_transaction,
+    _authenticate_google_identity,
+    get_or_create_google_user,
+    store_google_login_handoff,
+    consume_google_login_handoff,
 )
 from app.schemas.refresh_token import RefreshTokenRequest  # Import refresh-token request schema
 from app.api.dependencies import get_current_user  # Identifies the authenticated user from the access token.
@@ -261,58 +269,259 @@ async def google_login():
 
 #Endpoint purpose: google_callback() receives Google's authorization response and validates the 
 # OAuth transaction against Redis and the browser-binding cookie.
+
+# Endpoint purpose:
+# Receive Google's callback, validate our OAuth transaction,
+# exchange the authorization code, and verify Google's identity.
+
+
+# Endpoint purpose:
+# Receive Google's callback, validate the OAuth transaction,
+# verify Google's identity, and find or create the LifeTrack AI user.
+
 @router.get("/google/callback")
 async def google_callback(
-    code: str | None = None,
-    state: str | None = None,
-    error: str | None = None,
+    code: str | None = None,  # Authorization code returned by Google.
+    state: str | None = None,  # State value returned by Google.
+    error: str | None = None,  # Error returned if Google login fails.
     browser_binding: str | None = Cookie(
-        default=None,
-        alias="google_oauth_browser",
+        default=None,  # Cookie is optional at the HTTP level.
+        alias="google_oauth_browser",  # Name of our browser-binding cookie.
     ),
+    db: Session = Depends(get_db),  # Provides the database session.
 ):
     """
     Handle Google's redirect after the user completes authentication.
     """
 
-    # STEP 1: Check whether Google returned an authentication error.
-    if error:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Google authentication was cancelled or failed.",
+    # Create a helper to remove the temporary browser-binding cookie.
+    def clear_browser_cookie(response: RedirectResponse) -> None:
+        response.delete_cookie(
+            key="google_oauth_browser",
+            path=f"{settings.API_V1_PREFIX}/auth/google",
+            httponly=True,
+            secure=settings.GOOGLE_REDIRECT_URI.startswith("https://"),
+            samesite="lax",
         )
 
-    # STEP 2: Check whether Google returned both required parameters.
-    if not code or not state:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Google authorization code or state is missing.",
+    # Handle an error returned by Google.
+    if error:
+
+        # Attempt to consume the transaction so it cannot be reused.
+        # A missing or invalid cookie must not prevent cleanup of the response.
+        if state and browser_binding:
+            try:
+                await _consume_oauth_transaction(
+                    state=state,
+                    browser_binding=browser_binding,
+                )
+            except (ValueError, RuntimeError):
+                # Ignore cleanup errors because Google login has already failed.
+                pass
+
+        # Redirect the browser to the frontend with a generic error.
+        response = RedirectResponse(
+            url=(
+                f"{settings.FRONTEND_BASE_URL.rstrip('/')}"
+                f"{settings.GOOGLE_OAUTH_CALLBACK_PATH}"
+                f"#error=google_authentication_failed"
+            ),
+            status_code=status.HTTP_303_SEE_OTHER,
         )
+
+        # Remove the browser-binding cookie.
+        clear_browser_cookie(response)
+
+        # Prevent the error redirect from being cached.
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+
+        return response
+
+    # Check whether Google returned both required parameters.
+    if not code or not state:
+        response = RedirectResponse(
+            url=(
+                f"{settings.FRONTEND_BASE_URL.rstrip('/')}"
+                f"{settings.GOOGLE_OAUTH_CALLBACK_PATH}"
+                f"#error=invalid_google_callback"
+            ),
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+        # Remove the browser-binding cookie.
+        clear_browser_cookie(response)
+
+        # Prevent the error redirect from being cached.
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+
+        return response
 
     try:
-        # STEP 3: Retrieve the temporary transaction from Redis.
-        # This also validates the browser-binding cookie.
+        # Retrieve and validate the temporary OAuth transaction.
         oauth_transaction = await _consume_oauth_transaction(
             state=state,
             browser_binding=browser_binding,
         )
 
     except ValueError as exc:
-        # STEP 4: Reject invalid, expired, or mismatched transactions.
+        # Reject invalid, expired, or mismatched OAuth transactions.
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
 
-    # STEP 5: At this point, the OAuth transaction is validated.
-    # The next step will exchange the authorization code with Google.
-    return {
-        "message": "Google OAuth transaction validated successfully.",
-        "transaction_valid": True,
-    }
-     
+    try:
+        # Exchange Google's authorization code and verify its ID token.
+        google_claims = await _authenticate_google_identity(
+            code=code,
+            oauth_transaction=oauth_transaction,
+        )
 
-#Function purpose: _exchange_google_authorization_code() 
-# sends the authorization code to Google's token endpoint 
-# and receives Google's token response.
+    except ValueError as exc:
+        # Reject the login if Google's identity verification fails.
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+        ) from exc
 
+    try:
+        # Find an existing LifeTrack user or create a new one.
+        user = get_or_create_google_user(
+            db=db,
+            google_claims=google_claims,
+        )
+
+        # Commit the user and Google account changes.
+        db.commit()
+
+    except ValueError as exc:
+        # Undo pending database changes if account linking is rejected.
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    except Exception:
+        # Undo pending database changes if an unexpected error occurs.
+        db.rollback()
+        raise
+
+    try:
+        # Store only the LifeTrack user ID in Redis.
+        # Access and refresh tokens are not stored in Redis.
+        handoff_code = await store_google_login_handoff(
+            user_id=user.id,
+        )
+
+    except Exception as exc:
+        # Do not expose internal Redis errors to the browser.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Google login could not be completed. Please try again.",
+        ) from exc
+
+    # Build the frontend callback URL.
+    # The one-time handoff code is placed in the URL fragment.
+    frontend_callback_url = (
+        f"{settings.FRONTEND_BASE_URL.rstrip('/')}"
+        f"{settings.GOOGLE_OAUTH_CALLBACK_PATH}"
+        f"#code={handoff_code}"
+    )
+
+    # Redirect the browser to the frontend.
+    response = RedirectResponse(
+        url=frontend_callback_url,
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+    # Remove the browser-binding cookie after successful authentication.
+    clear_browser_cookie(response)
+
+    # Prevent the redirect response from being cached.
+    response.headers["Cache-Control"] = "no-store"
+
+    # Prevent the handoff code from being sent in referrer headers.
+    response.headers["Referrer-Policy"] = "no-referrer"
+
+    return response
+
+
+'''
+Purpose of this endpoint: The frontend sends the temporary Google handoff code to the backend. 
+The backend consumes that code, identifies the LifeTrack user, 
+creates a normal LifeTrack session, and returns access and refresh tokens.
+'''
+
+#Consume Google handoff → Lock User → Fetch latest User → Create session → Commit
+
+@router.post("/google/exchange", response_model=Token)
+async def google_login_exchange(
+    request: GoogleLoginExchangeRequest,  # Validate the frontend's handoff code.
+    db: Session = Depends(get_db),  # Get the database connection.
+):
+    # Consume the temporary code from Redis.
+    # GETDEL ensures that the same code cannot be used twice.
+    try:
+        user_id = await consume_google_login_handoff(request.code)
+    except ValueError as exc:
+        # Reject invalid, expired, or already-used codes.
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+        ) from exc
+
+    try:
+        # Step 1: Lock the user before creating session records.
+        lock_user_for_transaction(db, user_id)
+
+        # Step 2: Fetch the latest user record after acquiring the lock.
+        user = db.execute(
+            select(User)
+            .where(User.id == user_id)
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+
+        # Reject the login if the associated user no longer exists.
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Google login session is invalid.",
+            )
+
+        # Prevent disabled accounts from logging in.
+        if not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Your account is inactive.",
+            )
+
+        # Google login must only succeed for verified accounts.
+        if not user.is_verified:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Your email address is not verified.",
+            )
+
+        # Step 3: Create LifeTrack access and refresh tokens.
+        # The User lock is already held by this transaction.
+        tokens = create_user_session(
+            db=db,
+            user_id=user.id,
+        )
+
+        # Step 4: Save the new session records in PostgreSQL.
+        db.commit()
+
+        # Return LifeTrack tokens to the frontend.
+        return tokens
+
+    except Exception:
+        # Undo incomplete database changes and release transaction locks.
+        db.rollback()
+
+        # Let FastAPI handle the original error.
+        raise

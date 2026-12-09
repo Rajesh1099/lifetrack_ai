@@ -229,6 +229,7 @@ validates the browser-binding cookie, and deletes the Redis record.
 
 Why: A transaction must not be reusable. Once retrieved, it should be consumed exactly once.
 '''
+
 async def _consume_oauth_transaction(
     state: str,
     browser_binding: str | None,
@@ -236,45 +237,102 @@ async def _consume_oauth_transaction(
     """
     Retrieve and validate a Google OAuth transaction from Redis.
 
-    The transaction is deleted when retrieved so it cannot be reused.
+    The transaction is deleted only after browser validation succeeds.
+    Redis performs validation and deletion atomically.
     """
 
-    # STEP 1: Reject the request if the browser cookie is missing.
+    # Reject the request if the browser cookie is missing.
     if not browser_binding:
         raise ValueError("Google OAuth browser cookie is missing.")
 
-    # STEP 2: Build the Redis key using Google's returned state.
+    # Build the Redis key using Google's returned state.
     redis_key = f"google_oauth:{state}"
 
-    # STEP 3: Retrieve and delete the transaction atomically.
-    # getdel() ensures that the same transaction cannot be consumed twice.
-    transaction_json = await redis_client.getdel(redis_key)
-
-    # STEP 4: Reject the request if the transaction does not exist.
-    # It may have expired or already been used.
-    if transaction_json is None:
-        raise ValueError("Google OAuth transaction is invalid or expired.")
-
-    # STEP 5: Convert the stored JSON text back into a Python dictionary.
-    transaction_data = json.loads(transaction_json)
-
-    # STEP 6: Hash the browser-binding value received from the cookie.
+    # Hash the browser-binding value received from the cookie.
     received_binding_hash = hashlib.sha256(
         browser_binding.encode("utf-8")
     ).hexdigest()
 
-    # STEP 7: Compare both hashes using a constant-time comparison.
-    # This avoids exposing comparison timing information.
-    if not secrets.compare_digest(
+    # Define a Lua script to validate and consume the transaction atomically.
+    # Redis executes the complete script without another command interrupting it.
+    consume_script = """
+    local transaction_json = redis.call('GET', KEYS[1])
+
+    -- Return 0 if the transaction does not exist or has expired.
+    if not transaction_json then
+        return {0, ''}
+    end
+
+    -- Decode the stored JSON transaction safely.
+    local success, transaction_data = pcall(cjson.decode, transaction_json)
+
+    -- Return -1 if the stored transaction is invalid JSON.
+    if not success or type(transaction_data) ~= 'table' then
+        return {-1, ''}
+    end
+
+    -- Read the browser-binding hash stored in the transaction.
+    local stored_binding_hash = transaction_data['browser_binding_hash']
+
+    -- Reject transactions that do not contain a valid binding hash.
+    if type(stored_binding_hash) ~= 'string' then
+        return {-1, ''}
+    end
+
+    -- Do not delete the transaction when the browser binding is incorrect.
+    if stored_binding_hash ~= ARGV[1] then
+        return {-2, ''}
+    end
+
+    -- Delete the transaction only after successful browser validation.
+    redis.call('DEL', KEYS[1])
+
+    -- Return the validated transaction data.
+    return {1, transaction_json}
+    """
+
+    # Execute the validation and deletion as one atomic Redis operation.
+    result = await redis_client.eval(
+        consume_script,
+        1,
+        redis_key,
         received_binding_hash,
-        transaction_data["browser_binding_hash"],
-    ):
+    )
+
+    # Read the result status returned by the Lua script.
+    status = int(result[0])
+
+    # Reject missing or expired OAuth transactions.
+    if status == 0:
+        raise ValueError("Google OAuth transaction is invalid or expired.")
+
+    # Reject malformed transaction data.
+    if status == -1:
+        raise ValueError("Google OAuth transaction data is invalid.")
+
+    # Reject an incorrect browser-binding cookie without consuming the transaction.
+    if status == -2:
         raise ValueError("Google OAuth browser validation failed.")
 
-    # STEP 8: Return the verified transaction data.
+    # Reject any unexpected Redis response.
+    if status != 1:
+        raise RuntimeError("Unable to consume Google OAuth transaction.")
+
+    # Convert the stored JSON text into a Python dictionary.
+    transaction_data = json.loads(result[1])
+
+    # Read the nonce and PKCE verifier required for the remaining OAuth flow.
+    nonce = transaction_data.get("nonce")
+    code_verifier = transaction_data.get("code_verifier")
+
+    # Reject incomplete transaction data.
+    if not isinstance(nonce, str) or not isinstance(code_verifier, str):
+        raise ValueError("Google OAuth transaction data is incomplete.")
+
+    # Return the validated transaction data.
     return {
-        "nonce": transaction_data["nonce"],
-        "code_verifier": transaction_data["code_verifier"],
+        "nonce": nonce,
+        "code_verifier": code_verifier,
     }
 
     
@@ -283,6 +341,7 @@ Function purpose: _exchange_google_authorization_code()
 sends the authorization code to Google's 
 token endpoint and receives Google's token response.
 '''
+
 
 async def _exchange_google_authorization_code(
     code: str,
@@ -294,7 +353,7 @@ async def _exchange_google_authorization_code(
     The code verifier proves that this backend initiated the PKCE flow.
     """
 
-    # STEP 1: Prepare the data Google requires for code exchange.
+    # Prepare the data Google requires for code exchange.
     token_request_data = {
         "code": code,
         "client_id": settings.GOOGLE_CLIENT_ID,
@@ -305,29 +364,47 @@ async def _exchange_google_authorization_code(
     }
 
     try:
-        # STEP 2: Create an asynchronous HTTP client.
+        # Create an asynchronous HTTP client with a 10-second timeout.
         async with httpx.AsyncClient(timeout=10.0) as client:
 
-            # STEP 3: Send the authorization code to Google's token endpoint.
+            # Send the authorization code to Google's token endpoint.
             response = await client.post(
                 GOOGLE_TOKEN_URL,
                 data=token_request_data,
             )
 
-            # STEP 4: Raise an error if Google rejects the token exchange.
+            # Raise an exception if Google returns an unsuccessful HTTP status.
             response.raise_for_status()
 
-            # STEP 5: Convert Google's JSON response into a Python dictionary.
+            # Convert Google's JSON response into a Python object.
             token_data = response.json()
 
     except httpx.HTTPError as exc:
-        # STEP 6: Handle network errors and unsuccessful HTTP responses.
+        # Handle network errors, timeouts, and unsuccessful HTTP responses.
         raise ValueError(
             "Google authorization code exchange failed."
         ) from exc
 
-    # STEP 7: Return Google's token response for the next validation step.
+    except (ValueError, json.JSONDecodeError) as exc:
+        # Reject responses that do not contain valid JSON.
+        raise ValueError(
+            "Google returned an invalid token response."
+        ) from exc
+
+    # Ensure Google's response is a dictionary.
+    if not isinstance(token_data, dict):
+        raise ValueError("Google returned an invalid token response.")
+
+    # Extract the ID token required for identity verification.
+    google_id_token = token_data.get("id_token")
+
+    # Ensure the ID token exists and is a non-empty string.
+    if not isinstance(google_id_token, str) or not google_id_token:
+        raise ValueError("Google did not return a valid ID token.")
+
+    # Return the validated token response.
     return token_data
+
     
 
 '''
@@ -343,6 +420,7 @@ Nonce	Connects the ID token to this specific login attempt.
 Email verification	Confirms Google reports the email as verified.
 sub	Provides Google's stable account identifier.
 '''
+
 def _verify_google_id_token(
     google_id_token: str,
     expected_nonce: str,
@@ -351,12 +429,20 @@ def _verify_google_id_token(
     Verify Google's ID token and validate its identity claims.
 
     Google Auth verifies the token signature, issuer, audience, and expiry.
-    We additionally validate the nonce and verified email claim.
+    We additionally validate the nonce and required identity claims.
     """
 
-    # STEP 1: Verify the ID token using Google's official authentication library.
-    # This checks its signature, issuer, audience, and expiration.
+    # Reject an invalid ID token input before calling Google's library.
+    if not isinstance(google_id_token, str) or not google_id_token:
+        raise ValueError("Google ID token is invalid.")
+
+    # Reject an invalid expected nonce.
+    if not isinstance(expected_nonce, str) or not expected_nonce:
+        raise ValueError("Google OAuth nonce is invalid.")
+
     try:
+        # Verify the token using Google's official authentication library.
+        # This checks the signature, issuer, audience, and expiration.
         id_token_claims = id_token.verify_oauth2_token(
             google_id_token,
             Request(),
@@ -364,28 +450,45 @@ def _verify_google_id_token(
         )
 
     except ValueError as exc:
-        # STEP 2: Reject tokens that fail Google's verification.
-        raise ValueError("Google ID token verification failed.") from exc
+        # Reject tokens that fail Google's verification.
+        raise ValueError(
+            "Google ID token verification failed."
+        ) from exc
 
-    # STEP 3: Read the nonce contained in Google's verified token claims.
+    # Ensure Google's verified claims are returned as a dictionary.
+    if not isinstance(id_token_claims, dict):
+        raise ValueError("Google ID token claims are invalid.")
+
+    # Extract the nonce from the verified token.
     received_nonce = id_token_claims.get("nonce")
 
-    # STEP 4: Compare the returned nonce with our original login nonce.
-    if not received_nonce or not secrets.compare_digest(
-        received_nonce,
-        expected_nonce,
-    ):
+    # Ensure the nonce is a string before comparing it.
+    if not isinstance(received_nonce, str) or not received_nonce:
+        raise ValueError("Google ID token nonce is missing.")
+
+    # Compare the token nonce with the nonce generated for this login.
+    if not secrets.compare_digest(received_nonce, expected_nonce):
         raise ValueError("Google ID token nonce validation failed.")
 
-    # STEP 5: Check that Google has verified the user's email address.
+    # Extract Google's stable account identifier.
+    google_sub = id_token_claims.get("sub")
+
+    # Ensure the Google account identifier is a non-empty string.
+    if not isinstance(google_sub, str) or not google_sub:
+        raise ValueError("Google user identifier is missing.")
+
+    # Extract the email address from the verified claims.
+    email = id_token_claims.get("email")
+
+    # Ensure the email address is a non-empty string.
+    if not isinstance(email, str) or not email.strip():
+        raise ValueError("Google email address is missing.")
+
+    # Ensure Google reports that the email address is verified.
     if id_token_claims.get("email_verified") is not True:
         raise ValueError("Google email address is not verified.")
 
-    # STEP 6: Ensure the token contains Google's stable user identifier.
-    if not id_token_claims.get("sub"):
-        raise ValueError("Google user identifier is missing.")
-
-    # STEP 7: Return the verified identity claims.
+    # Return the verified identity claims.
     return id_token_claims
 
 
@@ -644,3 +747,100 @@ def get_or_create_google_user(
 
     # Return the newly created LifeTrack AI user.
     return new_user
+
+
+async def store_google_login_handoff(user_id: int) -> str:
+    """
+    Store a user's ID temporarily in Redis.
+
+    Returns a random, single-use code for the frontend.
+    No access or refresh tokens are stored in Redis.
+    """
+
+    # STEP 1: Generate a cryptographically secure random code.
+    handoff_code = secrets.token_urlsafe(32)
+
+    # STEP 2: Hash the code before using it as the Redis key.
+    # Redis will store only the hash, not the original code.
+    handoff_code_hash = hashlib.sha256(
+        handoff_code.encode("utf-8")
+    ).hexdigest()
+
+    # STEP 3: Build a unique Redis key using the hashed code.
+    redis_key = f"google_oauth_handoff:{handoff_code_hash}"
+
+    # STEP 4: Store only the user's ID as a string.
+    # The key automatically expires after the configured time.
+    stored = await redis_client.set(
+        redis_key,
+        str(user_id),
+        ex=settings.GOOGLE_OAUTH_HANDOFF_TTL_SECONDS,
+        nx=True,
+    )
+
+    # STEP 5: Reject the operation if Redis did not store the value.
+    if not stored:
+        raise RuntimeError("Unable to create Google login handoff.")
+
+    # STEP 6: Return the original code to the callback.
+    return handoff_code
+
+
+async def consume_google_login_handoff(handoff_code: str) -> int:
+    """
+    Consume a Google login handoff code exactly once.
+
+    Returns the associated LifeTrack user ID.
+    Redis GETDEL retrieves and deletes the code atomically.
+    """
+
+    # STEP 1: Check that the supplied code has the expected format.
+    # secrets.token_urlsafe(32) generates a 43-character URL-safe code.
+    allowed_characters = (
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        "abcdefghijklmnopqrstuvwxyz"
+        "0123456789-_"
+    )
+
+    if (
+        not isinstance(handoff_code, str)
+        or len(handoff_code) != 43
+        or not handoff_code.isascii()
+        or any(character not in allowed_characters for character in handoff_code)
+    ):
+        raise ValueError(
+            "Invalid, expired, or already-used Google login code."
+        )
+
+    # STEP 2: Hash the supplied code to locate its Redis entry.
+    handoff_code_hash = hashlib.sha256(
+        handoff_code.encode("utf-8")
+    ).hexdigest()
+
+    # STEP 3: Build the Redis key using the hash.
+    redis_key = f"google_oauth_handoff:{handoff_code_hash}"
+
+    # STEP 4: Retrieve and delete the entry in one atomic operation.
+    user_id_data = await redis_client.getdel(redis_key)
+
+    # STEP 5: Reject missing, expired, or previously consumed codes.
+    if user_id_data is None:
+        raise ValueError(
+            "Invalid, expired, or already-used Google login code."
+        )
+
+    # STEP 6: Convert the stored user ID into an integer.
+    try:
+        user_id = int(user_id_data)
+    except (TypeError, ValueError) as exc:
+        # Do not expose the stored Redis value.
+        raise RuntimeError(
+            "Google login handoff data is invalid."
+        ) from exc
+
+    # STEP 7: Reject invalid user IDs.
+    if user_id <= 0:
+        raise RuntimeError("Google login handoff data is invalid.")
+
+    # STEP 8: Return the LifeTrack user ID.
+    return user_id

@@ -10,7 +10,7 @@ used_at	Whether OTP was consumed
 attempt_count	Failed verification attempts
 created_at	Creation timestamp
 '''
-
+from sqlalchemy import CheckConstraint
 
 from datetime import datetime  # Used for expiry and creation timestamps
 
@@ -23,6 +23,14 @@ from app.database.base import Base  # Import the shared SQLAlchemy model base
 class EmailChangeToken(Base):
     # Define the database table name.
     __tablename__ = "email_change_tokens"
+    
+    __table_args__ = (
+        # Prevent negative OTP verification attempt counts.
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="ck_email_change_tokens_attempt_count",
+        ),
+    )
 
     # Unique ID for each email-change OTP record.
     id: Mapped[int] = mapped_column(primary_key=True)

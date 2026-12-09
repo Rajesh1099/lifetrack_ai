@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, String, func
+from sqlalchemy import Boolean, DateTime, Index, String, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base
@@ -98,8 +98,34 @@ class User(Base):
         nullable=True,
     )
     
+    # Track the number of account-deletion OTP resends within the 24-hour window.
+    account_deletion_resend_count: Mapped[int] = mapped_column(
+    default=0,  # Set zero for new records created through SQLAlchemy.
+    server_default="0",  # Let PostgreSQL set zero for existing and direct database inserts.
+    nullable=False,  # Always maintain a resend count.
+    )
+
+    # Store when the current account-deletion resend window started.
+    account_deletion_resend_window_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),  # Store the timestamp with timezone information.
+        nullable=True,  # NULL means no resend window has started.
+    )
+
+    # Store when the last account-deletion OTP was requested.
+    account_deletion_last_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),  # Store the timestamp with timezone information.
+        nullable=True,  # NULL means no account-deletion OTP was requested.
+    )
+    
     google_account = relationship(
     "GoogleAccount",
     back_populates="user",
     uselist=False, #uselist=False: Tells SQLAlchemy that this relationship returns one GoogleAccount object, not a list.
 )
+    
+# Enforce case-insensitive uniqueness for user email addresses.
+Index(
+    "uq_users_email_lower",
+    func.lower(User.email),
+    unique=True,
+)    

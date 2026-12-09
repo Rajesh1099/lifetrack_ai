@@ -14,7 +14,7 @@ created_at	Job creation timestamp
 updated_at	Last job update timestamp
 '''
 
-
+from sqlalchemy import CheckConstraint
 
 from datetime import datetime
 
@@ -33,6 +33,25 @@ from app.database.base import Base
 class EmailOutbox(Base):
 
     __tablename__ = "email_outbox"
+    
+    __table_args__ = (
+        # Allow only supported email delivery statuses.
+        CheckConstraint(
+            "status IN ('PENDING', 'PROCESSING', 'SENT', 'FAILED')",
+            name="ck_email_outbox_status",
+        ),
+
+        CheckConstraint(
+            "email_type IN ('VERIFICATION', 'PASSWORD_RESET', 'EMAIL_CHANGE', 'ACCOUNT_DELETION')",
+            name="ck_email_outbox_email_type",
+        ),
+
+        # Prevent negative retry counts.
+        CheckConstraint(
+            "retry_count >= 0",
+            name="ck_email_outbox_retry_count",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(
         primary_key=True

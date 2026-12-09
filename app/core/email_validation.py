@@ -88,11 +88,11 @@ def check_disposable_email_api(email: str) -> bool:
         return result.get("disposable") is True
 
     except (httpx.HTTPError, ValueError) as exc:
-        # Log the API failure without exposing it to the registration user.
         logging.warning("SkipSend API check failed: %s", exc)
 
-        # Fall back to the local blocklist if the external API is unavailable.
-        return False
+        # Check the local blocklist when the external API is unavailable.
+        email_domain = email.rsplit("@", 1)[1].lower()
+        return is_disposable_domain(email_domain)
 
 
 ''''
