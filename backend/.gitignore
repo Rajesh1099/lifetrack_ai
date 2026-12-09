@@ -16,3 +16,6 @@ __pycache__/
 # IDE
 .vscode/
 .idea/
+# Local credentials files
+credentails.txt
+credentials.txt
