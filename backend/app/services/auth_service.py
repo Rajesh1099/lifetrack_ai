@@ -27,6 +27,7 @@ from app.models.user import User  # Imports the User database model
 from app.models.refresh_token import RefreshToken  # Imports the refresh-token database model
 from app.models.email_outbox import EmailOutbox  # Imports the email outbox model
 from app.models.password_reset_token import PasswordResetToken  # Access password-reset token records.
+from app.models.user_role import UserRole
 
 from app.services.password_history_service import (
     validate_password_not_reused,
@@ -103,13 +104,17 @@ def register_user(db: Session, user_data: UserCreate) -> User:
 
         # Create the new user database object.
         new_user = User(
-            email=normalized_email,  # Store the email in lowercase.
-            first_name=user_data.first_name,  # Store the first name.
-            last_name=user_data.last_name,  # Store the last name.
-            password_hash=hash_password(user_data.password),  # Store only the hashed password.
-            verification_expires_at=datetime.now(timezone.utc) + timedelta(minutes=15),  # Set the 15-minute verification deadline.
-            verification_email_last_requested_at=datetime.now(timezone.utc),  # Record the initial verification request time.
-        )
+        email=normalized_email,
+        first_name=user_data.first_name,
+        last_name=user_data.last_name,
+        password_hash=hash_password(user_data.password),
+
+        # Every public registration receives the standard USER role.
+        role=UserRole.USER.value,
+
+        verification_expires_at=datetime.now(timezone.utc) + timedelta(minutes=15),
+        verification_email_last_requested_at=datetime.now(timezone.utc),
+    )
 
         # Add the new user to the database session.
         db.add(new_user)

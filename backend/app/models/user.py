@@ -4,6 +4,7 @@ from sqlalchemy import Boolean, DateTime, Index, String, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base
+from app.models.user_role import UserRole
 
 
 class User(Base):
@@ -11,6 +12,14 @@ class User(Base):
     __tablename__ = "users"
     
     id: Mapped[int] = mapped_column(primary_key=True)
+    
+    # Store the user's role; new accounts default to USER.
+    role: Mapped[str] = mapped_column(
+    String(20),
+    default=UserRole.USER.value,
+    server_default=UserRole.USER.value,
+    nullable=False,
+    )
     
     email: Mapped[str] = mapped_column(
     String(255),

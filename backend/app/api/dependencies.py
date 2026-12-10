@@ -9,6 +9,7 @@ import hashlib  # Hashes the JWT ID before checking the database.
 from app.models.revoked_access_token import RevokedAccessToken  # Imports the revoked access-token model.
 from app.models.token_family import TokenFamily  # Imports the login-session model.
 from datetime import datetime, timezone  # Imports UTC-aware date and time utilities.
+from app.models.user_role import UserRole
 
 
 bearer_scheme = HTTPBearer()  # Extracts Bearer credentials from requests.
@@ -60,3 +61,14 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(bearer_
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Email not verified")  # Rejects unverified users.
 
     return user  # Returns the authenticated user.
+
+
+def require_admin(current_user: User = Depends(get_current_user)):
+    # Allows access only to users with the ADMIN role.
+    if current_user.role != UserRole.ADMIN.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin access required",
+        )
+
+    return current_user

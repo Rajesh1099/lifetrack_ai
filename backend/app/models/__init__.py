@@ -11,3 +11,4 @@ from app.models.google_account import GoogleAccount
 from app.models.email_verification_otp import EmailVerificationOTP
 from app.models.account_deletion_audit import AccountDeletionAudit
 from app.models.account_deletion_otp import AccountDeletionOTP  # Register the account-deletion OTP model.
+from app.models.role_change_audit import RoleChangeAudit  # Register role-change audit model.

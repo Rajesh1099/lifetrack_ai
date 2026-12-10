@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session  # Provides the SQLAlchemy database session.
 from app.models.user import User  # Represents LifeTrack AI users.
 from app.models.google_account import GoogleAccount  # Represents linked Google identities.
 from app.models.email_verification_otp import EmailVerificationOTP
+from app.models.user_role import UserRole
 
 # Google OAuth authorization endpoint.
 GOOGLE_AUTHORIZATION_URL = settings.GOOGLE_AUTHORIZATION_URL
@@ -718,12 +719,15 @@ def get_or_create_google_user(
 
     # STEP 20: Create a new Google-only LifeTrack AI user.
     new_user = User(
-        email=email,
-        first_name=first_name,
-        last_name=last_name,
-        password_hash=None,
-        is_active=True,
-        is_verified=True,
+    email=email,
+    first_name=first_name,
+    last_name=last_name,
+    password_hash=None,
+    is_active=True,
+    is_verified=True,
+
+    # Every new Google registration receives the standard USER role.
+    role=UserRole.USER.value,
     )
 
     # Add the new user to the database transaction.
