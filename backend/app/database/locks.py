@@ -58,10 +58,13 @@ def lock_user_for_transaction(
 
     This ensures account and session operations for the same
     user execute one at a time.
+
+    Raises:
+        LookupError: If the requested user does not exist.
     """
 
     # Acquire an exclusive PostgreSQL row lock for this user.
-    db.execute(
+    result = db.execute(
         text(
             """
             SELECT id
@@ -72,3 +75,7 @@ def lock_user_for_transaction(
         ),
         {"user_id": user_id},
     )
+
+    # Check whether PostgreSQL found and locked the requested user.
+    if result.scalar_one_or_none() is None:
+        raise LookupError(f"User with ID {user_id} does not exist.")

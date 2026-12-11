@@ -18,7 +18,7 @@ python -m app.workers.email_worker
 
 uvicorn app.main:app --reload
 
-
+python -m scripts.bootstrap_admin --target-email "rajeshprojects10@gmail.com" --operator-email "rajeshprojects10@gmail.com" --reason "Initial administrator provisioning"
 
 auth.py will handle HTTP requests and responses.
 
