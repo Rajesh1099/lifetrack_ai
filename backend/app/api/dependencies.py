@@ -72,3 +72,19 @@ def require_admin(current_user: User = Depends(get_current_user)):
         )
 
     return current_user
+
+
+def require_user(current_user: User = Depends(get_current_user)):
+    """
+    Allows access only to accounts with the USER role.
+    ADMIN accounts cannot access user-only features.
+    """
+
+    # Reject ADMIN accounts from user-only endpoints.
+    if current_user.role != UserRole.USER.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User access required",
+        )
+
+    return current_user

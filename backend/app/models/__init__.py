@@ -12,3 +12,6 @@ from app.models.email_verification_otp import EmailVerificationOTP
 from app.models.account_deletion_audit import AccountDeletionAudit
 from app.models.account_deletion_otp import AccountDeletionOTP  # Register the account-deletion OTP model.
 from app.models.role_change_audit import RoleChangeAudit  # Register role-change audit model.
+from app.models.financial_profile import FinancialProfile
+from app.models.income_source import IncomeSource
+from app.models.income_record import IncomeRecord

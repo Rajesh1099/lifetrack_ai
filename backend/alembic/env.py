@@ -21,6 +21,9 @@ import app.models.email_change_token  # Register EmailChangeToken model.
 import app.models.account_deletion_audit  # Register AccountDeletionAudit model.
 import app.models.account_deletion_otp # Register the account-deletion OTP model.
 import app.models.role_change_audit  # Register role-change audit model.
+import app.models.financial_profile  # Register FinancialProfile model.
+import app.models.income_source  # Register IncomeSource model.
+import app.models.income_record
 
 config = context.config  # Get Alembic configuration.
 
