@@ -10,7 +10,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base
 
@@ -69,4 +69,10 @@ class FinancialProfile(Base):
             "financial_year_start_month BETWEEN 1 AND 12",
             name="ck_financial_profiles_start_month",
         ),
+    )
+
+    # Allow navigation from a financial profile to its owning user.
+    user = relationship(
+        "User",
+        back_populates="financial_profile",
     )

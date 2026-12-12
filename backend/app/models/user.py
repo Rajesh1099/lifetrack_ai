@@ -131,6 +131,18 @@ class User(Base):
     back_populates="user",
     uselist=False, #uselist=False: Tells SQLAlchemy that this relationship returns one GoogleAccount object, not a list.
 )
+    # One user has one financial profile.
+    financial_profile = relationship(
+     "FinancialProfile",
+    back_populates="user",
+    uselist=False,
+    )
+
+    # One user can have multiple income sources.
+    income_sources=relationship(
+    "IncomeSource",
+    back_populates="user",
+    )
     
 # Enforce case-insensitive uniqueness for user email addresses.
 Index(
@@ -138,3 +150,4 @@ Index(
     func.lower(User.email),
     unique=True,
 )    
+

@@ -6,6 +6,11 @@ db.refresh()	Reloads an object with the latest database values	Refresh = Reload
 db.scalars()	Executes a query and extracts selected values/objects	Scalars = Read
 
 
+Remember this distinction
+- CASCADE: Delete the parent, automatically delete its children.
+- RESTRICT: Prevent parent deletion while children exist.
+- SET NULL: Delete the parent but set the children's foreign key to NULL, if the column permits it.
+
 Remember this:
 - ForeignKey = Database connection.
 - Relationship = Python object connection.

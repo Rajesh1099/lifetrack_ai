@@ -27,7 +27,7 @@ from sqlalchemy import (
     Text,
     func,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column,relationship
 
 from app.database.base import Base
 
@@ -107,5 +107,11 @@ class IncomeRecord(Base):
             "income_type IN ('PERSONAL_INCOME', 'BUSINESS_REVENUE')",
             name="ck_income_records_income_type",
         ),
+    )
+    
+    # Navigate from an income record to its associated income source.
+    income_source = relationship(
+        "IncomeSource",
+        back_populates="income_records",
     )
 

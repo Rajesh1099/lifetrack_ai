@@ -15,3 +15,4 @@ from app.models.role_change_audit import RoleChangeAudit  # Register role-change
 from app.models.financial_profile import FinancialProfile
 from app.models.income_source import IncomeSource
 from app.models.income_record import IncomeRecord
+from app.models.business_expense import BusinessExpense

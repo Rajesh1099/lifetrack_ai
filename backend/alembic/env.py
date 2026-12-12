@@ -24,6 +24,7 @@ import app.models.role_change_audit  # Register role-change audit model.
 import app.models.financial_profile  # Register FinancialProfile model.
 import app.models.income_source  # Register IncomeSource model.
 import app.models.income_record
+import app.models.business_expense
 
 config = context.config  # Get Alembic configuration.
 

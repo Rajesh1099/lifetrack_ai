@@ -1,0 +1,435 @@
+
+"""
+FILE: business_expense_service.py
+
+PURPOSE:
+This service manages business and freelance operating expenses.
+
+WHY DO WE NEED THIS FILE?
+The API endpoint should not contain all the database operations
+and business rules. We keep those responsibilities in this service.
+
+RESPONSIBILITIES:
+1. Validate the selected business/freelance income source.
+2. Check that the source belongs to the authenticated user.
+3. Reject inactive or unsupported income sources.
+4. Create, retrieve, list, update and delete business expenses.
+5. Prevent users from accessing another user's expense records.
+
+EXAMPLE:
+A business owner records office rent of Rs. 20,000.
+This service verifies the business source and then saves the expense.
+"""
+
+# Session is used to communicate with the database through SQLAlchemy.
+from sqlalchemy.orm import Session
+
+# BusinessExpense represents the business_expenses database table.
+from app.models.business_expense import BusinessExpense
+
+# IncomeSource represents the income_sources database table.
+# We need it to verify ownership and the type of income source.
+from app.models.income_source import IncomeSource
+
+
+# Only BUSINESS and FREELANCE sources can have business expenses.
+# SALARY, RENTAL, INVESTMENT and OTHER sources are not allowed here.
+#
+# A set is used because we only need to check whether a source type
+# belongs to these allowed categories.
+ALLOWED_BUSINESS_SOURCE_TYPES = {"BUSINESS", "FREELANCE"}
+
+
+def validate_business_income_source(
+    db: Session,
+    user_id: int,
+    income_source_id: int,
+    require_active: bool = True,
+) -> IncomeSource:
+    """
+    PURPOSE:
+    Validate the income source before creating or updating an expense.
+
+    CHECKS:
+    1. Does the income source exist?
+    2. Does it belong to the authenticated user?
+    3. Is its type BUSINESS or FREELANCE?
+    4. Is it active, when an active source is required?
+
+    RETURNS:
+    Returns the matching IncomeSource database object if validation
+    succeeds. Raises ValueError if validation fails.
+
+    WHY A SEPARATE FUNCTION?
+    We need these checks in both create and update operations.
+    Keeping them in one function avoids duplicating the same logic.
+    """
+
+    # Search for an income source using all three conditions:
+    #
+    # 1. The source ID must match the requested income_source_id.
+    # 2. The source must belong to the authenticated user.
+    # 3. The source type must be BUSINESS or FREELANCE.
+    #
+    # This prevents a user from using another user's income source
+    # or using a salary source for business expenses.
+    income_source = (
+        db.query(IncomeSource)
+        .filter(
+            IncomeSource.id == income_source_id,
+            IncomeSource.user_id == user_id,
+            IncomeSource.source_type.in_(ALLOWED_BUSINESS_SOURCE_TYPES),
+        )
+        .first()
+    )
+
+    # If no matching source is found, reject the operation.
+    # This also handles sources belonging to another user.
+    if income_source is None:
+        raise ValueError(
+            "Business or freelance income source not found."
+        )
+
+    # When require_active is True, the income source must be active.
+    #
+    # We require an active source when creating a new expense
+    # or moving an existing expense to another source.
+    if require_active and not income_source.is_active:
+        raise ValueError(
+            "Cannot record expenses against an inactive income source."
+        )
+
+    # Return the matching IncomeSource object.
+    # The calling function can use this result if required.
+    return income_source
+
+
+def create_business_expense(
+    db: Session,
+    user_id: int,
+    expense_data: dict,
+) -> BusinessExpense:
+    """
+    PURPOSE:
+    Create and save a new business expense.
+
+    EXAMPLE:
+    A user records office rent of Rs. 20,000 for their business.
+
+    INPUT:
+    db           - Database session.
+    user_id      - ID of the authenticated user.
+    expense_data - Expense details received from the API layer.
+
+    RETURNS:
+    Returns the newly created BusinessExpense object.
+    """
+
+    # Before saving the expense, verify that the selected income
+    # source belongs to this user, is BUSINESS or FREELANCE,
+    # and is currently active.
+    validate_business_income_source(
+        db=db,
+        user_id=user_id,
+        income_source_id=expense_data["income_source_id"],
+    )
+
+    # Create a SQLAlchemy BusinessExpense object using the
+    # validated data received from the API layer.
+    business_expense = BusinessExpense(**expense_data)
+
+    try:
+        # Add the new expense object to the database session.
+        # At this point, it is not permanently saved yet.
+        db.add(business_expense)
+
+        # Commit sends the INSERT operation to PostgreSQL
+        # and permanently saves the new expense.
+        db.commit()
+
+        # Refresh retrieves the saved database values.
+        # This is useful for fields generated by the database,
+        # such as the new ID and creation timestamp.
+        db.refresh(business_expense)
+
+        # Return the newly created expense to the caller.
+        return business_expense
+
+    except Exception:
+        # If any database operation fails, rollback cancels
+        # the uncommitted transaction.
+        db.rollback()
+
+        # Raise the original error so the API layer can handle it.
+        raise
+
+
+def get_business_expense(
+    db: Session,
+    user_id: int,
+    expense_id: int,
+) -> BusinessExpense | None:
+    """
+    PURPOSE:
+    Retrieve one specific business expense.
+
+    EXAMPLE:
+    A user wants to view expense record ID 101.
+
+    WHY DO WE NEED user_id?
+    The user must only retrieve expenses belonging to them.
+
+    RETURNS:
+    BusinessExpense object if found.
+    None if the expense does not exist or belongs to another user.
+    """
+
+    # Start a query to retrieve BusinessExpense records.
+    return (
+        db.query(BusinessExpense)
+
+        # Join IncomeSource because BusinessExpense does not
+        # directly contain user_id.
+        #
+        # The income_source_id in BusinessExpense connects
+        # to the id column in IncomeSource.
+        .join(
+            IncomeSource,
+            BusinessExpense.income_source_id == IncomeSource.id,
+        )
+
+        # Apply two conditions:
+        # 1. Find the requested expense ID.
+        # 2. Ensure its associated income source belongs to this user.
+        .filter(
+            BusinessExpense.id == expense_id,
+            IncomeSource.user_id == user_id,
+        )
+
+        # Return the first matching expense.
+        # If no record matches, return None.
+        .first()
+    )
+
+
+def get_business_expenses(
+    db: Session,
+    user_id: int,
+    income_source_id: int | None = None,
+) -> list[BusinessExpense]:
+    """
+    PURPOSE:
+    Retrieve business expenses belonging to a user.
+
+    TWO USE CASES:
+
+    1. If income_source_id is not provided:
+       Retrieve all business expenses belonging to the user.
+
+    2. If income_source_id is provided:
+       Retrieve only expenses linked to that particular
+       business or freelance income source.
+
+    RETURNS:
+    A list of BusinessExpense objects.
+    """
+
+    # Start by querying BusinessExpense records.
+    query = (
+        db.query(BusinessExpense)
+
+        # Join IncomeSource so we can check which user
+        # owns the income source associated with each expense.
+        .join(
+            IncomeSource,
+            BusinessExpense.income_source_id == IncomeSource.id,
+        )
+
+        # Retrieve only expenses belonging to the authenticated user.
+        .filter(IncomeSource.user_id == user_id)
+    )
+
+    # Check whether the caller supplied a particular income source ID.
+    #
+    # If None, this condition is skipped and all of the user's
+    # business expenses remain in the query.
+    #
+    # If an ID is supplied, add another filter to retrieve
+    # expenses belonging only to that particular source.
+    if income_source_id is not None:
+        query = query.filter(
+            BusinessExpense.income_source_id == income_source_id
+        )
+
+    # Sort matching expenses by expense date, newest first.
+    # all() executes the final database query and returns
+    # every matching record as a Python list.
+    return query.order_by(
+        BusinessExpense.expense_date.desc()
+    ).all()
+
+
+def update_business_expense(
+    db: Session,
+    user_id: int,
+    expense_id: int,
+    update_data: dict,
+) -> BusinessExpense | None:
+    """
+    PURPOSE:
+    Update an existing business expense.
+
+    EXAMPLE:
+    A user recorded office rent as Rs. 20,000.
+    Later, they correct the amount to Rs. 22,000.
+
+    The user can also correct the income source if the expense
+    was accidentally assigned to the wrong business.
+
+    RETURNS:
+    Updated BusinessExpense object if found.
+    None if the expense does not exist or does not belong to the user.
+    """
+
+    # First retrieve the expense using its ID and the user's ID.
+    # This ensures the user cannot update another user's expense.
+    business_expense = get_business_expense(
+        db=db,
+        user_id=user_id,
+        expense_id=expense_id,
+    )
+
+    # If the expense was not found, stop the update operation.
+    if business_expense is None:
+        return None
+
+    try:
+        # Define the fields that the user is allowed to update.
+        #
+        # ID, created_at and updated_at are not included because
+        # users must not manually change these fields.
+        allowed_fields = {
+            "income_source_id",
+            "category",
+            "amount",
+            "expense_date",
+            "description",
+        }
+
+        # Get the income source ID supplied in the update request.
+        #
+        # If the user did not supply a new income_source_id,
+        # use the source ID already associated with this expense.
+        effective_income_source_id = update_data.get(
+            "income_source_id",
+            business_expense.income_source_id,
+        )
+
+        # Check whether the user is actually changing the source.
+        #
+        # If both IDs are the same, the source has not changed.
+        # If they are different, the user is moving the expense
+        # to another business or freelance source.
+        source_changed = (
+            effective_income_source_id
+            != business_expense.income_source_id
+        )
+
+        # Validate the final income source before applying changes.
+        #
+        # The source must belong to the user and be BUSINESS
+        # or FREELANCE.
+        #
+        # If the source has changed, it must also be active.
+        # If the source has not changed, historical expense
+        # corrections are allowed even if the source is inactive.
+        validate_business_income_source(
+            db=db,
+            user_id=user_id,
+            income_source_id=effective_income_source_id,
+            require_active=source_changed,
+        )
+
+        # Go through each field and value supplied for the update.
+        # This is a loop because the user may update one field
+        # or several fields in the same request.
+        for field, value in update_data.items():
+
+            # Reject any field that is not in our allowed field list.
+            if field not in allowed_fields:
+                raise ValueError(
+                    f"Field '{field}' cannot be updated."
+                )
+
+            # setattr dynamically updates the selected model field.
+            #
+            # Example:
+            # field = "amount"
+            # value = 22000
+            #
+            # This performs:
+            # business_expense.amount = 22000
+            setattr(business_expense, field, value)
+
+        # Save all validated changes to PostgreSQL.
+        db.commit()
+
+        # Refresh the object with the latest database values.
+        db.refresh(business_expense)
+
+        # Return the updated expense.
+        return business_expense
+
+    except Exception:
+        # Undo the transaction if validation or database operations fail.
+        db.rollback()
+
+        # Pass the original error to the API layer.
+        raise
+
+
+def delete_business_expense(
+    db: Session,
+    user_id: int,
+    expense_id: int,
+) -> bool:
+    """
+    PURPOSE:
+    Delete one business expense belonging to the user.
+
+    EXAMPLE:
+    A user wants to remove an expense that was entered by mistake.
+
+    RETURNS:
+    True  - If the expense was successfully deleted.
+    False - If the expense was not found or does not belong to the user.
+    """
+
+    # Retrieve the expense using its ID and the authenticated user's ID.
+    # This ensures users can delete only their own expenses.
+    business_expense = get_business_expense(
+        db=db,
+        user_id=user_id,
+        expense_id=expense_id,
+    )
+
+    # Stop if the expense does not exist or is not owned by this user.
+    if business_expense is None:
+        return False
+
+    try:
+        # Mark the expense object for deletion from the database.
+        db.delete(business_expense)
+
+        # Commit permanently applies the DELETE operation in PostgreSQL.
+        db.commit()
+
+        # Return True to indicate successful deletion.
+        return True
+
+    except Exception:
+        # Undo the transaction if deletion fails.
+        db.rollback()
+
+        # Raise the original database error.
+        raise

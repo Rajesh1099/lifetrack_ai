@@ -12,7 +12,7 @@ from sqlalchemy import (
     Text,
     func,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column,relationship
 
 from app.database.base import Base
 
@@ -77,6 +77,7 @@ class IncomeSource(Base):
         onupdate=func.now(),
         nullable=False,
     )
+    
 
     # Restrict source types to the supported categories.
     __table_args__ = (
@@ -86,4 +87,20 @@ class IncomeSource(Base):
             "'RENTAL', 'INVESTMENT', 'OTHER')",
             name="ck_income_sources_source_type",
         ),
+    )
+    
+    user = relationship(
+        "User",
+        back_populates="income_sources",
+    )
+
+    # One income source can have multiple income records.
+    income_records = relationship(
+        "IncomeRecord",
+        back_populates="income_source",
+    )
+    
+    business_expenses = relationship(
+    "BusinessExpense",
+    back_populates="income_source",
     )

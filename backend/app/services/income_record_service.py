@@ -237,3 +237,42 @@ def validate_income_type(
             f"Income type '{income_type}' is not allowed "
             f"for source type '{source_type}'."
         )
+
+
+
+def delete_income_record(
+    db: Session,
+    user_id: int,
+    income_record_id: int,
+) -> bool:
+    """
+    Delete an income record belonging to the specified user.
+
+    Returns True if deleted, or False if the record does not exist.
+    """
+
+    # Step 1: Retrieve the income record belonging to this user.
+    income_record = get_income_record(
+        db=db,
+        user_id=user_id,
+        income_record_id=income_record_id,
+    )
+
+    # Step 2: Stop if the record does not exist or is not owned by this user.
+    if income_record is None:
+        return False
+
+    try:
+        # Step 3: Mark the income record for deletion.
+        db.delete(income_record)
+
+        # Step 4: Commit the deletion to PostgreSQL.
+        db.commit()
+
+        # Step 5: Confirm successful deletion.
+        return True
+
+    except Exception:
+        # Undo the transaction if deletion fails.
+        db.rollback()
+        raise

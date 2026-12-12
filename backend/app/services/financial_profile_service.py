@@ -149,3 +149,39 @@ def update_financial_profile(
 
 
 
+def delete_financial_profile(
+    db: Session,
+    user_id: int,
+) -> bool:
+    """
+    Delete the financial profile belonging to this user.
+
+    Returns True if deleted, or False if no profile exists.
+    """
+
+    # Step 1: Retrieve the profile belonging to this user.
+    profile = get_financial_profile(
+        db=db,
+        user_id=user_id,
+    )
+
+    # Step 2: If no profile exists, stop the operation.
+    if profile is None:
+        return False
+
+    try:
+        # Step 3: Mark the profile for deletion in SQLAlchemy.
+        db.delete(profile)
+
+        # Step 4: Commit the transaction to apply the deletion in PostgreSQL.
+        db.commit()
+
+        # Step 5: Return True to indicate successful deletion.
+        return True
+
+    except Exception:
+        # If deletion fails, roll back the transaction.
+        db.rollback()
+        raise
+
+

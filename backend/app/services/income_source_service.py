@@ -8,9 +8,11 @@ update_income_source	Update a source
 '''
 
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.income_source import IncomeSource
+from app.models.income_record import IncomeRecord
 
 
 def create_income_source(
@@ -123,3 +125,58 @@ def update_income_source(
         db.rollback()
         raise
 
+
+
+def delete_income_source(
+    db: Session,
+    user_id: int,
+    income_source_id: int,
+) -> bool:
+    """
+    Delete an income source belonging to the specified user.
+
+    An income source cannot be deleted if income records
+    are associated with it.
+
+    Returns True if deleted, or False if not found.
+    """
+
+    # Step 1: Retrieve the income source belonging to this user.
+    income_source = get_income_source(
+        db=db,
+        user_id=user_id,
+        income_source_id=income_source_id,
+    )
+
+    # Step 2: Stop if the source does not exist or is not owned by this user.
+    if income_source is None:
+        return False
+
+    # Step 3: Check whether any income records reference this source.
+    existing_record = db.scalar(
+        select(IncomeRecord.id)
+        .where(
+            IncomeRecord.income_source_id == income_source_id
+        )
+        .limit(1) #min 1 record
+    )
+
+    # Step 4: Prevent deletion if dependent income records exist.
+    if existing_record is not None:
+        raise ValueError(
+            "Cannot delete this income source because income records exist."
+        )
+
+    try:
+        # Step 5: Mark the income source for deletion.
+        db.delete(income_source)
+
+        # Step 6: Commit the deletion to PostgreSQL.
+        db.commit()
+
+        return True
+
+    except Exception:
+        # Undo the transaction if deletion fails.
+        db.rollback()
+        raise
